@@ -1,6 +1,6 @@
 # 系统架构 v2（三端独立产物）
 
-> 目标态架构文档。**当前仓库代码仍是 v1（Mac 跑 server.py + 网页 UI）**，v2 的改造按 §12 分期实施。
+> 目标态架构文档。v2 落地现状：桌面端 Tauri v2 工程与 iOS SwiftUI 重写已完成；**Mac 侧 DDC 执行仍复用既有 Python `server.py`（v1 实测时序零改动）**，Tauri App 作为本地客户端壳；常驻地址守护由 `agent/address_sync.py` 承担。
 > 视觉与交互规范见 [design.md](design.md)：颜色/字阶/间距令牌、**文字系统（8 级字阶、数字与单位格式、混排规则）**、Source Route / Sequence Meter 等组件规格、状态矩阵、**动效系统（时长曲线令牌 + 逐交互规格 + 编排）**、交付资产与验收清单。
 > 硬件环境不变：MacBook Pro 走 HDMI1（唯一能写 DDC 的口）、Windows 台式机走 DP、HKC S2716Q、iPhone 13（iOS 18.7.7），同一局域网。
 
@@ -29,8 +29,8 @@
 
 | 端       | 产物                          | 格式                                                      | 技术栈                                | 构建命令                                                                | 目标机器                               |
 | ------- | --------------------------- | ------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------- | ---------------------------------- |
-| Mac     | **MonitorSwitch.dmg**       | `.dmg`（内含 `.app`，ad-hoc 或 Developer ID 签名 + 可选公证）       | Tauri v2（Rust 核心 + 自建前端 UI）        | `npm run build:mac` → `tauri build --target universal-apple-darwin` | macOS 12+，Intel / Apple Silicon 通用 |
-| Windows | **MonitorSwitch-Setup.exe** | NSIS 安装包（`.exe`，可选 `--bundle nsis` 出 `.msi`）            | 同一套 Tauri 工程（`#[cfg(windows)]` 分支） | `npm run build:win` → `tauri build --bundles nsis`                  | Windows 10 / 11 x64                |
+| Mac     | **MonitorSwitch.dmg**       | `.dmg`（内含 `.app`，ad-hoc 或 Developer ID 签名 + 可选公证）       | Tauri v2（Rust 核心 + 自建前端 UI）        | Actions `desktop.yml`：`npm ci` → `npm run build` → `tauri build --target universal-apple-darwin` | macOS 12+，Intel / Apple Silicon 通用 |
+| Windows | **MonitorSwitch-Setup.exe** | NSIS 安装包（`.exe`，可选 `--bundle nsis` 出 `.msi`）            | 同一套 Tauri 工程（`#[cfg(windows)]` 分支） | Actions `desktop.yml`：`npm ci` → `npm run build` → `tauri build --bundles nsis`                  | Windows 10 / 11 x64                |
 | iOS     | **MonitorSwitch.ipa**       | 未签名 `.ipa` → 免费 Apple ID 自签安装（AltStore / SideStore，7 天） | SwiftUI（沿用现有工程）                    | GitHub Actions `macos-15` 或本地 Xcode                                 | iPhone，iOS 16+                     |
 
 **关键点：Mac 和 Windows 是同一份 Tauri 工程的两个 target**，共享：地址解析、HTTP 客户端、状态模型、UI 组件；只有「DDC 控制」是 macOS 专属（`#[cfg(target_os = "macos")]`）。
@@ -59,18 +59,20 @@ flowchart TB
         WK["Worker switch.tiaogou.shop<br/>GET /api/address<br/>POST /register<br/>KV: address"]
     end
 
-    subgraph MAC["Mac · MonitorSwitch.app（控制端，唯一能写 DDC）"]
-        MUI["自建 UI<br/>切换 / 电源 / 状态 / 设置"]
-        MCORE["Rust core<br/>动作状态机 · 地址同步 · 服务宿主"]
-        MAPI["本地 HTTP API :8000<br/>给 Win / iOS 调用"]
-        MMDNS["mDNS 应答 :5353<br/>monitor-switch.local（可选）"]
-        MUSN["UDP 广播 :8001<br/>（可选，兜底发现）"]
-        MDDC["DDC 通道<br/>内置 ddcctl sidecar"]
-        MUI <--> MCORE
-        MCORE --> MAPI
-        MCORE --> MMDNS
-        MCORE --> MUSN
-        MCORE -->|"subprocess"| MDDC
+    subgraph MAC["Mac · 控制端（唯一能写 DDC）"]
+        subgraph EXE["Python 执行器（既有 server.py，复用 v1 实测时序）"]
+            MAPI["本地 HTTP :8000<br/>/status · /switch · /power"]
+            MMDNS["mDNS 应答 :5353（可选）"]
+            MUSN["UDP 广播 :8001（可选）"]
+            MDDC["ddcctl 定制 sidecar<br/>输入源 / 电源 VCP"]
+            MAPI --> MDDC
+        end
+        subgraph APP["MonitorSwitch.app（Tauri 壳 · 客户端）"]
+            MUI["自建 UI<br/>切换 / 电源 / 状态 / 设置"]
+            MCORE["Rust core<br/>状态模型 · 地址解析 · 托盘"]
+            MUI <--> MCORE
+        end
+        MCORE -->|"127.0.0.1:8000"| MAPI
     end
 
     subgraph WIN["Windows · MonitorSwitch.exe（客户端）"]
@@ -91,7 +93,7 @@ flowchart TB
 
     WRES -->|"GET /status · /switch · /power"| MAPI
     IRES -->|"GET /status · /switch · /power"| MAPI
-    MCORE -->|"启动拉 1 次 + 变更才推送"| WK
+    AGENT["agent/address_sync.py<br/>启动比对一次 · 仅本地 IP 变更才推送"] --> WK
     WRES -.->|"缓存失效时才拉"| WK
     IRES -.->|"缓存失效时才拉"| WK
     MDDC -->|"DDC/CI"| MON
@@ -130,7 +132,7 @@ flowchart TB
 
 * **前端**：React + TypeScript（`apps/desktop/src`），深色 UI 与现有网页风格保持一致；Windows /macOS 共用组件，按平台微调（窗口尺寸、托盘）。
 
-* **DDC 实现**：优先 **sidecar 复用已验证的定制&#x20;**`ddcctl`（`-i` 输入源、`-P` 电源，`WIN_SEQUENCE` 序列不变），保证「Mac 侧能切 Windows」这一硬件特性零风险复现；后续可换成 Rust `ddc-hi` 直连 IOKit 以减少外部二进制。
+* **DDC 实现（v2 落地口径）**：DDC 执行仍由 Mac 上既有 Python 服务（`server.py`）完成，沿用已验证的定制 `ddcctl`（`-i` 输入源、`-P` 电源，`WIN_SEQUENCE` 序列不变），保证「Mac 侧能切 Windows」这一硬件特性零风险复现；Tauri 壳不直接 spawn ddcctl，只经 `127.0.0.1:8000` 发 HTTP。后续可把执行器迁进 Rust 直连 IOKit，减少外部依赖。
 
 * **iOS 保持 SwiftUI**：`apps/ios` 现有工程已能出 IPA 并装到 iPhone 13，不动技术栈，只改地址解析逻辑。
 
@@ -146,25 +148,25 @@ flowchart TB
 
 `mermaid
 flowchart LR
-    subgraph APP["MonitorSwitch.app"]
+    subgraph EXE["Python 执行器（既有 server.py）"]
+        SRV["本地 HTTP :8000<br/>/status · /switch · /power"]
+        MD["mDNS :5353（可选）"]
+        BC["UDP 广播 :8001（可选）"]
+        DDC["ddcctl 定制 sidecar"]
+        SRV --> DDC
+    end
+    subgraph APP["MonitorSwitch.app（Tauri 壳 · 客户端）"]
         UI["前端 UI（WebView）"]
         IPC["Tauri IPC"]
         CORE["Rust core"]
-        SM["动作状态机<br/>busy / action / progress / total"]
-        SYNC["地址同步器<br/>启动拉 1 次 · 变更才推送"]
-        NET["网络监听<br/>IP 变化事件"]
-        SRV["本地 HTTP :8000"]
-        MD["mDNS :5353（可选）"]
-        BC["UDP 广播 :8001（可选）"]
-        DDC["ddcctl sidecar"]
+        SM["动作状态模型<br/>busy / action / progress / total"]
+        RES["地址解析<br/>本地 → 缓存 → 云端兜底"]
+        UI <--> IPC <--> CORE
+        CORE --> SM
+        CORE --> RES
     end
-    UI <--> IPC <--> CORE
-    CORE --> SM --> DDC
-    CORE --> SYNC
-    NET --> SYNC
-    CORE --> SRV --> SM
-    CORE --> MD
-    CORE --> BC
+    AGENT["agent/address_sync.py<br/>启动比对 · 仅 IP 变更才推送"]
+    APP -->|"127.0.0.1:8000"| SRV
 `
 
 ### 5.2 自建 UI（表面清单）
@@ -359,7 +361,7 @@ sequenceDiagram
 
 | 路由                                            | 方法   | 语义变化                                                   |
 | --------------------------------------------- | ---- | ------------------------------------------------------ |
-| `GET /api/address`                            | GET  | 主入口。返回 `{ok, ip, ips, port, host, ts}`；客户端**仅缓存失效时**调用 |
+| `GET /api/address`                            | GET  | 主入口。返回 `{ip, port, updated_at, age_ms, stale}`；客户端**仅缓存失效时**调用 |
 | `POST /register`                              | POST | 语义收紧为「**变更通知**」：Mac 只在 IP 变化时调用，幂等覆盖写 KV               |
 | `GET /healthz`                                | GET  | 新增：Worker 自身存活探测，便于诊断                                  |
 | `/`、`/go`、`/icon.png`、`/manifest.webmanifest` | —    | **v2 下线**（不再提供网页入口页，UI 已内置到客户端）                        |
@@ -399,37 +401,36 @@ sequenceDiagram
 `
 monitor-switch/
 ├── apps/
-│   ├── desktop/                  # Tauri v2：一套代码出 dmg + NSIS
-│   │   ├── src/                  # 前端 UI（React + TS，自建界面）
-│   │   ├── src-tauri/
-│   │   │   ├── src/
-│   │   │   │   ├── main.rs
-│   │   │   │   ├── ddc.rs        # #[cfg(macos)] 输入源/电源控制（sidecar 或 IOKit）
-│   │   │   │   ├── server.rs     # #[cfg(macos)] 本地 HTTP :8000
-│   │   │   │   ├── sync.rs       # 地址同步：启动拉一次 + 变更推送
-│   │   │   │   ├── discovery.rs  # 可选：mDNS / UDP 广播
-│   │   │   │   └── client.rs     # #[cfg(windows)] HTTP 客户端 + 缓存
-│   │   │   ├── binaries/         # ddcctl sidecar（macOS，定制版）
-│   │   │   └── tauri.conf.json   # bundle.targets = ["dmg"] / ["nsis"]
-│   │   └── package.json
-│   └── ios/                      # SwiftUI，出 ipa
-│       ├── project.yml
-│       └── MonitorSwitch/
-├── services/
-│   └── worker/                   # Cloudflare Worker（仅地址簿）
+│   └── desktop/                  # Tauri v2：一套代码出 dmg + NSIS
+│       ├── src/                  # 前端 UI（React + TS，自建界面）
+│       ├── src-tauri/
+│       │   ├── src/
+│       │   │   ├── main.rs
+│       │   │   └── lib.rs        # 命令：bootstrap/refresh/switch/power/sync/discover/set_host/hide/quit
+│       │   ├── icons/
+│       │   └── tauri.conf.json
+│       └── package.json
+├── ios/
+│   ├── project.yml               # XcodeGen 工程
+│   └── MonitorSwitch/            # SwiftUI，出 ipa
+│       ├── DesignTokens.swift
+│       ├── Components.swift
+│       ├── MonitorClient.swift
+│       └── ContentView.swift
+├── agent/
+│   └── address_sync.py            # Mac 地址守护：启动比对一次 + 仅 IP 变更才推送
+├── worker/                       # Cloudflare Worker（仅地址簿：/api/address · /register · /healthz）
 ├── packages/
-│   ├── shared/                   # 共享类型/协议定义（TS）
-│   └── design-tokens/            # tokens.json → tokens.css / Tokens.swift（唯一真源）
-├── assets/                       # 图标、dmg 背景、NSIS 插图、iOS 引导图
+│   └── design-tokens/            # tokens.json / tokens.css（颜色/字阶/动效真源）
+├── assets/icons/                  # 应用图标母版与派生尺寸
 ├── docs/
-│   ├── architecture.md           # 本文件（v2）
+│   ├── architecture.md            # 本文件（v2）
 │   ├── design.md                  # 设计规范（Instrument）
 │   ├── flow.md                   # 流程图与时序图（v2）
 │   └── troubleshooting.md
 ├── .github/workflows/
-│   ├── desktop-mac.yml           # 出 dmg
-│   ├── desktop-win.yml           # 出 NSIS exe
-│   └── ios.yml                   # 出 ipa
+│   ├── desktop.yml               # 矩阵：macOS universal dmg + Windows NSIS exe
+│   └── ios.yml                   # 出未签名 ipa
 └── README.md
 `
 
