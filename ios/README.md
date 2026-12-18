@@ -1,0 +1,57 @@
+# iOS App · 显示器切换
+
+原生 SwiftUI 小 App，功能和网页版一致：
+
+- 启动后向 Worker 地址簿 `https://switch.tiaogou.shop/api/address` 取 Mac 当前局域网 IP（每 30 秒刷新，IP 变化自动跟随；并缓存上次地址备用）
+- 直连 Mac 的 HTTP 接口：`/status` 每 2 秒轮询；按钮调用 `/switch?action=mac|win`、`/power?state=off|on`
+- 4 个按钮：切到 Mac / 切到 Windows / 关闭显示器 / 打开显示器；顶部显示「当前输入源」「屏幕开/关」
+- Info.plist 已配置 `NSAllowsArbitraryLoads`（允许访问局域网 HTTP）和 `NSLocalNetworkUsageDescription`（首次会弹本地网络权限）
+
+## 构建
+
+### 方式 A：GitHub Actions（不用装 Xcode）
+
+推代码 / 手动触发 `iOS Build` workflow，在 Actions 页面或 Artifacts 下载：
+
+- `MonitorSwitch-unsigned-ipa` → 未签名 IPA
+- `MonitorSwitch-xcodeproj` → 生成的 Xcode 工程（仓库里没提交 `.xcodeproj`，靠 `project.yml` 生成）
+
+### 方式 B：Mac 本地构建
+
+需要**完整版 Xcode**（App Store 免费下载，不是只有命令行工具）：
+
+```bash
+# 1. 安装 Xcode 后切换
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+# 2. 构建
+cd ios
+./build.sh        # 没有 xcodegen 会自动 brew install xcodegen
+```
+
+产物：`ios/dist/MonitorSwitch-unsigned.ipa`
+
+## 安装到 iPhone（免费 Apple ID 自签，7 天有效）
+
+1. iPhone：设置 → 隐私与安全性 → 开发者模式 → 打开并重启；首次装完还要在 设置 → 通用 → VPN 与设备管理 里信任证书
+2. 电脑（Mac/Windows）安装 AltServer（AltStore Classic）或 SideStore 首次配置
+3. 首次数据线连 iPhone，用 AltStore/SideStore 安装 `MonitorSwitch-unsigned.ipa`（用免费 Apple ID 签名）
+4. 之后 AltStore 在电脑开着且同一 Wi-Fi 时自动每 7 天续签；SideStore 在手机本地自续
+5. 首次打开 App 若提示「允许访问本地网络」，点允许；「刷新」按钮可手动重新取地址
+
+限制：免费账号同时最多 3 个自签 App，证书 7 天过期（续签后数据不丢）。
+
+## 结构
+
+```
+ios/
+├── project.yml                    # xcodegen 工程描述（Bundle ID: shop.tiaogou.monitorswitch）
+├── build.sh                       # 本地一键构建未签名 IPA
+├── MonitorSwitch/
+│   ├── MonitorSwitchApp.swift     # @main 入口
+│   ├── ContentView.swift          # 深色 UI + 四个按钮 + 状态
+│   ├── MonitorClient.swift        # Worker 取地址 + 轮询 + 触发动作
+│   ├── Info.plist                 # ATS / 本地网络权限
+│   └── Assets.xcassets/AppIcon    # 1024 图标
+└── .github/workflows/ios.yml      # 云端构建（位于仓库根 .github）
+```
