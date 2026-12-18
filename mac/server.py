@@ -14,12 +14,14 @@
 """
 
 import json
+import os
 import re
 import socket
 import struct
 import subprocess
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DDCCTL = "/usr/local/bin/ddcctl"
@@ -29,6 +31,7 @@ MAGIC = "MONITOR_SWITCH_DISCOVERY"
 MDNS_ADDR = "224.0.0.251"
 MDNS_PORT = 5353
 MDNS_ALIAS = "monitor-switch.local"   # iPhone 书签用：http://monitor-switch.local:8000/
+WORKER_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.json")
 
 # 切到 Windows 的可靠序列（实测两次成功，输入源稳定落在 4=DP/Windows）
 WIN_SEQUENCE = [3, 4, 2, 15, 16, 17, 18, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
@@ -399,16 +402,56 @@ def _dns_encode(name):
     return out + b"\x00"
 
 
+def worker_reporter():
+    """可选：定时把本机局域网 IP 上报到 Cloudflare Worker（只上报地址，不暴露服务）。
+    读取同目录 worker.json：{"url": "https://<worker域名>", "token": "<上报密钥>", "interval": 30}
+    没配置 worker.json 就不启用，不影响原有局域网/UDP/mDNS 功能。"""
+    if not os.path.exists(WORKER_CONFIG):
+        return
+    try:
+        with open(WORKER_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        url = cfg["url"].rstrip("/")
+        token = cfg.get("token", "")
+        interval = max(5, int(cfg.get("interval", 30)))
+    except Exception as e:
+        print(f"[worker] worker.json 读取失败，上报已禁用：{e}")
+        return
+    while True:
+        ok = False
+        try:
+            ips = [ip for ip in local_ips() if not ip.startswith("127.")]
+            if ips:
+                body = json.dumps({
+                    "ips": ips, "port": HTTP_PORT, "host": socket.gethostname()
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    url + "/register", data=body, method="POST",
+                    headers={"Content-Type": "application/json",
+                             "Authorization": "Bearer " + token,
+                             # Cloudflare 会拦默认的 Python-urllib UA，必须显式指定
+                             "User-Agent": "monitor-switch-reporter/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    resp.read()
+                ok = True
+        except Exception as e:
+            print(f"[worker] 上报失败：{e}")
+        time.sleep(interval if ok else 5)   # 失败 5 秒后重试
+
+
 def main():
     threading.Thread(target=discovery_broadcaster, daemon=True).start()
     threading.Thread(target=periodic_refresh, daemon=True).start()
     threading.Thread(target=mdns_responder, daemon=True).start()
+    threading.Thread(target=worker_reporter, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
     ips = local_ips()
     print(f"✅ 显示器切换服务已启动（Mac 控制）")
     print(f"   网页：http://{ips[0]}:{HTTP_PORT}/")
     print(f"   手机/固定入口：http://{MDNS_ALIAS}:{HTTP_PORT}/")
     print(f"   UDP 广播端口：{DISCOVERY_PORT}")
+    print(f"   Worker 上报：{'已配置' if os.path.exists(WORKER_CONFIG) else '未配置（跳过）'}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

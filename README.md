@@ -73,6 +73,14 @@ http://monitor-switch.local:8000/
 
 > iPhone 的 Safari 收不到 UDP 广播，所以手机端走 mDNS 域名而不是嗅探脚本。
 
+### 3b. Cloudflare Worker 地址簿（可选，手机打开更快）
+
+mDNS 首次解析慢，可改用 Worker 做「地址簿」：
+
+- iPhone 打开 **https://switch.tiaogou.shop/** → Worker 302 跳转到 `http://<Mac当前局域网IP>:8000/`（切换流量仍走局域网，不经公网）
+- Mac 的 `server.py` 每 30 秒把本机局域网 IP 上报给 Worker（配置在 `mac/worker.json`，模板 `worker.json.example`）
+- Worker 代码与部署说明见 `worker/` 目录
+
 ### 4. Mac 桌面入口（可选）
 
 `mac/显示器切换-打开网页.command`：先探测本机服务是否在线，在线直接打开页面，否则跑嗅探脚本兜底。
