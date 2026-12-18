@@ -21,6 +21,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -223,6 +224,78 @@ def power_on():
             state["progress"] = state["total"]
 
 
+UI_HTML = r"""<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0f1220">
+<title>显示器切换</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         font-family:-apple-system,"PingFang SC",sans-serif; background:#0f1220; color:#e8eaf2;
+         padding:16px; }
+  .card { width:min(440px,100%); background:#1a1e33; border-radius:20px; padding:32px 26px;
+          box-shadow:0 20px 60px rgba(0,0,0,.45); text-align:center; }
+  h1 { font-size:20px; margin:0 0 6px; }
+  .sub { color:#8b90ad; font-size:13px; margin-bottom:28px; }
+  .status { font-size:17px; font-weight:600; min-height:26px; line-height:1.5; }
+  .bar { height:8px; background:#2a2f4a; border-radius:6px; overflow:hidden; margin-top:20px; display:none; }
+  .bar > i { display:block; height:100%; width:0; background:linear-gradient(90deg,#10b981,#34d399); transition:.3s; }
+  .foot { margin-top:20px; font-size:13px; color:#8b90ad; min-height:20px; }
+  .foot a { color:#7aa2ff; text-decoration:none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🖥️ 显示器切换</h1>
+  <div class="sub">HKC S2716Q · 由 Mac 可靠控制</div>
+  <div class="status" id="st">处理中…</div>
+  <div class="bar" id="bar"><i id="fill"></i></div>
+  <div class="foot" id="foot"></div>
+</div>
+<script>
+const ACTION = "__ACTION__";
+const BACK = __BACK__;
+const BUSY = {mac:'正在切换到 Mac…', win:'正在切换 Windows（约 20 秒，请勿操作）…', off:'正在关闭显示器…', on:'正在唤醒显示器…'};
+function $(id){ return document.getElementById(id); }
+(async () => {
+  $('st').textContent = BUSY[ACTION] || '处理中…';
+  if (ACTION === 'win' || ACTION === 'on') { $('bar').style.display = 'block'; }
+  try {
+    const url = (ACTION === 'mac' || ACTION === 'win') ? '/switch?action=' + ACTION : '/power?state=' + ACTION;
+    await fetch(url);
+  } catch (e) {}
+  poll();
+})();
+async function poll() {
+  try {
+    const s = await (await fetch('/status')).json();
+    if (s.busy) {
+      if (s.total > 0 && (ACTION === 'win' || ACTION === 'on')) $('fill').style.width = (100 * s.progress / s.total) + '%';
+      if (ACTION === 'win') $('st').textContent = '正在切换 Windows… ' + s.progress + '/' + s.total;
+      setTimeout(poll, 500);
+    } else {
+      $('fill').style.width = '100%';
+      $('st').textContent = s.last_error ? ('出错：' + s.last_error) : (s.last_result || '完成');
+      if (BACK && /^https?:\/\//.test(BACK)) {
+        $('foot').innerHTML = '1.5 秒后自动返回… <a id="bk">立即返回</a>';
+        const bk = $('bk'); if (bk) { bk.href = BACK; }
+        setTimeout(() => location.replace(BACK), 1500);
+      } else {
+        $('foot').innerHTML = '<a href="/">返回控制页</a>';
+      }
+    }
+  } catch (e) { setTimeout(poll, 800); }
+}
+</script>
+</body>
+</html>"""
+
+
 ACTIONS = {
     "mac": switch_to_mac,
     "win": switch_to_win,
@@ -396,6 +469,20 @@ class Handler(BaseHTTPRequestHandler):
                 s = dict(state)
             s["ok"] = True
             self._send(200, json.dumps(s, ensure_ascii=False))
+        elif path == "/ui":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            params = {k: urllib.parse.unquote(v) for k, v in
+                      (p.split("=", 1) for p in qs.split("&") if "=" in p)}
+            action = params.get("action", "")
+            if action not in ACTIONS:
+                self._send(400, json.dumps({"ok": False, "error": "action 须为 mac/win/off/on"}))
+                return
+            back = params.get("back", "")
+            if not re.match(r"^https?://[^\s\"'<>]+$", back):
+                back = ""
+            safe_back = json.dumps(back).replace("<", "\\u003c").replace(">", "\\u003e")
+            page_out = UI_HTML.replace("__ACTION__", action).replace("__BACK__", safe_back)
+            self._send(200, page_out, "text/html; charset=utf-8")
         elif path == "/switch":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             action = dict(p.split("=", 1) for p in qs.split("&") if "=" in p).get("action")

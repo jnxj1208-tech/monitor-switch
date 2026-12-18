@@ -28,6 +28,7 @@ python3 discover_monitor_switch.py --open --scan
 - `GET /status`      状态（current：1=Mac，4=Windows；display_on：屏幕开/关；busy/progress）
 - `GET /switch?action=mac|win`  触发切换输入源
 - `GET /power?state=off|on`     关闭 / 打开显示器
+- `GET /ui?action=mac|win|off|on&back=<url>`  手机入口页跳过来用的「动作执行页」：展示进度，完成后自动跳回 `back`（即 Cloudflare Worker 的固定域名入口页）
 
 ## 说明
 - 输入源码：1=Mac(HDMI1)，4=Windows(DP)。

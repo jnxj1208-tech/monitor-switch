@@ -77,10 +77,12 @@ http://monitor-switch.local:8000/
 
 ### 3b. Cloudflare Worker 地址簿（可选，手机打开更快）
 
-mDNS 首次解析慢，可改用 Worker 做「地址簿」：
+mDNS 首次解析慢，可改用 Worker 做「地址簿 + 手机入口页」：
 
-- iPhone 打开 **https://switch.tiaogou.shop/** → Worker 302 跳转到 `http://<Mac当前局域网IP>:8000/`（切换流量仍走局域网，不经公网）
-- Mac 的 `server.py` 每 30 秒把本机局域网 IP 上报给 Worker（配置在 `mac/worker.json`，模板 `worker.json.example`）
+- iPhone 打开 **https://switch.tiaogou.shop/**，看到的是 Worker 直接返回的入口页（带图标/可「添加到主屏幕」，主屏幕书签永远是这个固定域名，不会变成局域网 IP）
+- 入口页上的 4 个按钮（切 Mac / 切 Windows / 关屏 / 开屏）链接到 `http://<Mac当前局域网IP>:8000/ui?action=...&back=https://switch.tiaogou.shop/`：由手机浏览器直连局域网 Mac 执行（不经公网转发），Mac 的 `/ui` 页面显示进度，完成后自动跳回固定域名入口页
+- Mac 的 `server.py` 每 30 秒把本机局域网 IP 上报给 Worker（配置在 `mac/worker.json`，模板 `worker.json.example`）；IP 变了入口页里的按钮自动跟着变
+- 旧的 302 直跳仍保留在 `https://switch.tiaogou.shop/go`
 - Worker 代码与部署说明见 `worker/` 目录
 
 ### 4. Mac 桌面入口（可选）
@@ -97,6 +99,7 @@ mDNS 首次解析慢，可改用 Worker 做「地址簿」：
 | `GET /switch?action=win` | 切到 Windows（DP，序列码，约 20–30 秒） |
 | `GET /power?state=off` | 关闭显示器（VCP `0xD6 = 4` 待机，当前显示 Mac 或 Windows 都生效） |
 | `GET /power?state=on` | 打开显示器（`0xD6 = 1`，必要时自动重试并让 Mac 屏幕休眠→唤醒一次促使 HDMI 重新握手，约 3–15 秒） |
+| `GET /ui?action=mac\|win\|off\|on&back=<url>` | 手机入口页用的动作执行页：显示进度，完成后自动跳回 `back` |
 
 `current`：`1` = Mac，`4` = Windows；`display_on`：`true` 屏幕开，`false` 屏幕关。
 
