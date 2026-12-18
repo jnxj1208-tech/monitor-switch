@@ -12,7 +12,9 @@ apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
 
 # 构建产物
+dist-v2/
 ios/dist-artifacts/
 windows/build/
 windows/dist/
-*.specvite.config.ts.timestamp-*
+*.spec
+vite.config.ts.timestamp-*

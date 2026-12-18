@@ -1,108 +1,70 @@
 # monitor-switch · 局域网显示器输入源软切换
 
-两台电脑共用一台显示器，不用按显示器上的物理按钮，在**网页 / 手机**上点一下就能切换输入源，还能远程**关闭 / 打开显示器**。
+两台电脑共用一台显示器，不用按显示器上的物理按钮，在 **Mac / Windows / iPhone 三端独立 App** 里点一下就能切换输入源，还能远程关闭 / 打开显示器。
 
-> **v2 目标（设计中）**：三端独立产物 —— Mac .dmg、Windows NSIS .exe、iOS .ipa，各自内置自建 UI（Tauri v2 + SwiftUI），地址同步改为「Mac 启动拉一次 + IP 变化才推送」「客户端缓存优先 + 云端兜底」。
-> 架构见 [docs/architecture.md](docs/architecture.md)，视觉与交互规范见 [docs/design.md](docs/design.md)。当前仓库代码仍为 v1（Python 服务 + 网页 UI）。
+> **v2 状态**：三端独立安装包由 GitHub Actions 构建 —— macOS `.dmg`（universal）、Windows NSIS `.exe`、iOS 未签名 `.ipa`；Mac / Windows 用同一套 Tauri v2 工程（React + TS 自建 UI），iOS 用 SwiftUI 自建 UI。
+> 地址同步：Mac 启动比对一次、仅本地 IP 变化才推送；Windows / iOS 缓存优先，连不上才拉云端。
+> 架构见 [docs/architecture.md](docs/architecture.md)，视觉与交互规范见 [docs/design.md](docs/design.md)，切换流程与时序见 [docs/flow.md](docs/flow.md)。
 
-实测环境：**HKC S2716Q**（HDMI1 ← MacBook Pro，DP ← Windows 台式机），macOS + Windows 11 + iPhone，同一局域网。
+实测环境：**HKC S2716Q**（HDMI1 ← MacBook Pro，DP ← Windows 台式机），macOS + Windows 11 + iPhone 13（iOS 18.7.7），同一局域网。
 
-## 为什么服务放在 Mac 上
+## 产物与安装
+
+| 端 | 产物 | 安装方式 |
+|---|---|---|
+| macOS | `MonitorSwitch_2.0.0_universal.dmg` | 挂载后拖入「应用程序」；未签名首次需右键 → 打开 |
+| Windows | `MonitorSwitch_2.0.0_x64-setup.exe` | NSIS 安装包，装到 `%LOCALAPPDATA%\MonitorSwitch` |
+| iOS | `MonitorSwitch-unsigned.ipa` | AltStore / SideStore 免费 Apple ID 自签（7 天续签），首次打开允许「本地网络」 |
+
+构建流水线：`.github/workflows/desktop.yml`（macOS dmg + Windows NSIS 矩阵）、`.github/workflows/ios.yml`（iOS ipa）。
+
+## 为什么控制服务放在 Mac 上
 
 这台显示器的 DDC/CI 输入切换有个很怪的特性（实测结论）：
 
 - **只有从 Mac（HDMI 口）发 DDC 命令才稳定可靠**；Windows 侧写入一律无效（回读报 `os error -1071241847`）。
 - 切回 Mac：单发输入码 `1` 即可，约 2 秒。
-- 切到 Windows：**必须快速连续发送一整组输入码**，单发会被显示器自动弹回 Mac，全程约 20–30 秒。
+- 切到 Windows：**必须快速连续发送一整组输入码**（17 个码），单发会被显示器自动弹回 Mac，全程约 20–30 秒。
 - 切换期间**不能有并发的 DDC 读轮询**，否则会互相干扰导致偶发失败。
 
-因此架构是：Mac 跑唯一的控制服务（HTTP + 网页 UI），Windows / iPhone 都只是客户端。
+v2 落地口径：**DDC 执行仍由 Mac 上既有 Python 服务（`mac/server.py`，legacy）完成**，沿用已验证的定制 `ddcctl`；Tauri / iOS 客户端只经局域网 `:8000` 发 HTTP，不直接调 DDC。
 
-## 架构图
+## 架构概览
 
 ```mermaid
-flowchart LR
-    subgraph LAN["同一局域网 192.168.0.x"]
-        subgraph MAC["MacBook Pro（控制端）"]
-            SRV["server.py<br/>HTTP :8000 网页+API<br/>UDP :8001 广播<br/>mDNS :5353 应答"]
-            DDC["ddcctl"]
-            SRV -->|"DDC/CI 命令"| DDC
-        end
-        subgraph WIN["Windows 台式机（客户端）"]
-            WCMD["桌面入口 .cmd"] --> WPY["discover_monitor_switch.py<br/>UDP 嗅探 + 网段扫描"]
-        end
-        PHONE["iPhone Safari<br/>http://monitor-switch.local:8000/"]
+flowchart TB
+    subgraph CF["Cloudflare · 仅地址簿"]
+        WK["Worker switch.tiaogou.shop<br/>GET /api/address · POST /register · GET /healthz"]
     end
-    MON["HKC S2716Q 显示器"]
-    DDC -->|"HDMI1（DDC 通道）"| MON
-    WIN -->|"DP（仅画面）"| MON
-    MAC -->|"HDMI1（画面）"| MON
-    WPY -.->|"发现服务地址"| SRV
-    WCMD -.->|"打开网页 /switch"| SRV
-    PHONE -.->|"mDNS 解析 + HTTP"| SRV
+    subgraph MAC["Mac（唯一控制端）"]
+        EXE["Python 执行器 server.py :8000<br/>/status · /switch · /power"]
+        AGT["agent/address_sync.py<br/>启动比对 · 仅 IP 变更推送"]
+        EXE --> AGT
+    end
+    WIN["Windows App（客户端）"]
+    IOS["iPhone App（客户端）"]
+    WIN -->|"HTTP :8000"| EXE
+    IOS -->|"HTTP :8000"| EXE
+    AGT -->|"变更才推送"| WK
+    WIN -.->|"缓存失效才拉"| WK
+    IOS -.->|"缓存失效才拉"| WK
 ```
 
-更多细节见 [docs/architecture.md](docs/architecture.md)（各端职责、端口协议、地址同步），视觉规范见 [docs/design.md](docs/design.md)，切换流程见 [docs/flow.md](docs/flow.md)。
+### 地址同步规则
 
-## 快速开始
+- **Mac 代理**（`agent/address_sync.py`，LaunchAgent 常驻）：启动时拉一次云端与本机 IP 比对；一致且记录新鲜就不发请求；之后只在本地 IP 真的变化（或记录过期）才推送一次。
+- **Windows / iOS**：先读落盘缓存直连；探测失败才拉云端 `/api/address`，拿到后更新缓存并落盘。
+- Worker **只存地址**，不转发任何切换 / 电源流量，也不下发 UI。
 
-### 1. Mac（控制端，必须先启动）
-
-前置：安装 [ddcctl](https://github.com/kfix/ddcctl) 到 `/usr/local/bin/ddcctl`，Python 3。
-
-```bash
-cd mac
-chmod +x 启动服务.command
-./启动服务.command        # 或 python3 server.py
-```
-
-启动后自动打开网页 `http://<Mac_IP>:8000/`，两个大按钮：**切到 Mac** / **切到 Windows**（带进度条），下方还有 **关闭显示器** / **打开显示器** 两个电源按钮。
-
-> 电源控制走 DDC 的 VCP `0xD6`，官方 ddcctl 没有该参数，仓库 `mac/` 下已带定制版 `ddcctl`（`server.py` 优先用同目录这份）。需要重建时运行 `mac/build-ddcctl.sh`（补丁见 `mac/ddcctl-power.patch`，仅 Intel Mac）。
-
-### 2. Windows（客户端）
-
-把 `windows/` 下两个文件放到桌面（需已安装 Python 3）：
-
-- 双击 **显示器切换-打开网页.cmd**：自动嗅探 Mac 服务地址（UDP 8001 广播优先，网段扫描兜底）并打开浏览器。Mac 的 IP 变了也不用改任何东西。
-
-### 3. iPhone（客户端）
-
-连同一 Wi-Fi，Safari 打开：
-
-```
-http://monitor-switch.local:8000/
-```
-
-`monitor-switch.local` 由 Mac 服务内置的 mDNS 应答解析，IP 变动自动跟随。可「分享 → 添加到主屏幕」当 App 用。
-
-> iPhone 的 Safari 收不到 UDP 广播，所以手机端走 mDNS 域名而不是嗅探脚本。
-
-### 3b. Cloudflare Worker 地址簿（可选，手机打开更快）
-
-mDNS 首次解析慢，可改用 Worker 做「地址簿 + 手机入口页」：
-
-- iPhone 打开 **https://switch.tiaogou.shop/**，看到的是 Worker 直接返回的入口页（带图标/可「添加到主屏幕」，主屏幕书签永远是这个固定域名，不会变成局域网 IP）
-- 入口页上的 4 个按钮（切 Mac / 切 Windows / 关屏 / 开屏）链接到 `http://<Mac当前局域网IP>:8000/ui?action=...&back=https://switch.tiaogou.shop/`：由手机浏览器直连局域网 Mac 执行（不经公网转发），Mac 的 `/ui` 页面显示进度，完成后自动跳回固定域名入口页
-- Mac 的 `server.py` 每 30 秒把本机局域网 IP 上报给 Worker（配置在 `mac/worker.json`，模板 `worker.json.example`）；IP 变了入口页里的按钮自动跟着变
-- 旧的 302 直跳仍保留在 `https://switch.tiaogou.shop/go`
-- Worker 代码与部署说明见 `worker/` 目录
-
-### 4. Mac 桌面入口（可选）
-
-`mac/显示器切换-打开网页.command`：先探测本机服务是否在线，在线直接打开页面，否则跑嗅探脚本兜底。
-
-## API
+## 本地 API（Mac 执行器，给三端客户端）
 
 | 路径 | 说明 |
 |---|---|
-| `GET /` | 可视化切换网页（深色 UI，双按钮 + 进度条） |
-| `GET /status` | JSON：`busy / action / progress / total / last_result / current / display_on / ok` |
+| `GET /status` | JSON：`busy / action / progress / total / last_result / last_error / current / display_on / ok` |
 | `GET /switch?action=mac` | 切到 Mac（HDMI1，输入码 1，约 2 秒） |
-| `GET /switch?action=win` | 切到 Windows（DP，序列码，约 20–30 秒） |
-| `GET /power?state=off` | 关闭显示器（VCP `0xD6 = 4` 待机，当前显示 Mac 或 Windows 都生效） |
-| `GET /power?state=on` | 打开显示器（`0xD6 = 1`，必要时自动重试并让 Mac 屏幕休眠→唤醒一次促使 HDMI 重新握手，约 3–15 秒） |
-| `GET /ui?action=mac\|win\|off\|on&back=<url>` | 手机入口页用的动作执行页：显示进度，完成后自动跳回 `back` |
+| `GET /switch?action=win` | 切到 Windows（DP，17 码序列，约 20–30 秒） |
+| `GET /power?state=off` | 关闭显示器（VCP `0xD6 = 4` 待机） |
+| `GET /power?state=on` | 打开显示器（`0xD6 = 1`，必要时重试并促使 HDMI 重握手，约 3–15 秒） |
 
 `current`：`1` = Mac，`4` = Windows；`display_on`：`true` 屏幕开，`false` 屏幕关。
 
@@ -110,27 +72,23 @@ mDNS 首次解析慢，可改用 Worker 做「地址簿 + 手机入口页」：
 
 ```
 monitor-switch/
-├── mac/                          # 控制端（唯一能发 DDC 的机器）
-│   ├── server.py                 # HTTP 8000 + UDP 8001 广播 + mDNS 5353 应答 + 网页 UI
-│   ├── ddcctl                    # 定制版 ddcctl（新增 -P，支持 VCP 0xD6 开关屏）
-│   ├── ddcctl-power.patch        # 相对 kfix/ddcctl v1 的补丁
-│   ├── build-ddcctl.sh           # 重新编译定制版 ddcctl
-│   ├── 启动服务.command           # 双击启动（自动杀旧进程）
-│   ├── discover_monitor_switch.py# 嗅探脚本（服务没起时兜底找地址）
-│   └── 显示器切换-打开网页.command # 桌面入口：本机在线直开，否则嗅探
-├── windows/                      # 客户端
-│   ├── discover_monitor_switch.py# UDP 嗅探 + 网段扫描 + 校验 /status
-│   └── 显示器切换-打开网页.cmd     # 桌面双击入口
-└── docs/
-    ├── architecture.md           # 架构图 + 组件/端口/协议说明
-    ├── design.md                  # 设计规范（Instrument：颜色/字阶/动效令牌 + 组件 + 验收）
-    ├── flow.md                   # 切换流程图 + 时序图
-    └── troubleshooting.md        # 踩坑记录与排查手册
+├── apps/desktop/              # Tauri v2：一套代码出 macOS dmg + Windows NSIS
+│   ├── src/                   # 前端 UI（React + TS，自建界面）
+│   └── src-tauri/             # Rust 核心：状态模型 · 地址解析 · 托盘 · 命令
+├── ios/MonitorSwitch/         # SwiftUI 客户端：DesignTokens / Components / MonitorClient / ContentView
+├── agent/address_sync.py      # Mac 地址守护：启动比对 + 仅变更推送
+├── worker/                    # Cloudflare Worker（仅地址簿）
+├── packages/design-tokens/     # 颜色 / 字阶 / 动效令牌单一真源
+├── assets/icons/              # 应用图标母版与派生尺寸
+├── docs/                      # architecture / design / flow / troubleshooting
+├── mac/                       # legacy：Python DDC 执行器、定制 ddcctl、v1 脚本
+├── windows/                   # legacy：v1 嗅探脚本与打包产物
+└── .github/workflows/         # desktop.yml · ios.yml
 ```
 
 ## 已知限制
 
-- 换一台显示器，输入码映射和「切 Windows 需要序列」的结论**不一定成立**，需要重新实测（方法见 troubleshooting）。
-- Mac 重启后需重新双击 `启动服务.command`（未做开机自启）。
-- 切换后画面偏暗：多半是对比度 VCP `0x12` 被带偏到 0，执行 `ddcctl -d 1 -b 82 -c 50` 恢复（亮度/对比度按自己习惯调整）。
-- 关屏后显示器进入待机，DDC 回读仍可用，但单靠 DDC 唤醒不一定一次成功：`power_on` 会重试 `0xD6=1`，并在第 4 次失败后让 Mac 屏幕休眠→唤醒一次（`pmset displaysleepnow` + `caffeinate -u`）促使 HDMI 重新握手。
+- 换一台显示器，输入码映射和「切 Windows 需要序列」的结论**不一定成立**，需要重新实测（方法见 [troubleshooting.md](docs/troubleshooting.md)）。
+- 三端安装包均**未签名**：macOS 首次右键打开；Windows 可能弹 SmartScreen；iOS 靠免费 Apple ID 7 天续签。
+- 切换后画面偏暗：多半是对比度 VCP `0x12` 被带偏到 0，执行 `ddcctl -d 1 -b 82 -c 50` 恢复（亮度 / 对比度按自己习惯调整）。
+- 关屏后显示器进入待机，DDC 回读仍可用，但单靠 DDC 唤醒不一定一次成功：`power_on` 会重试 `0xD6=1`，失败后让 Mac 屏幕休眠 → 唤醒一次促使 HDMI 重新握手。
