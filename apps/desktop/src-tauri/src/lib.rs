@@ -421,7 +421,16 @@ fn sniff(timeout_ms: u64) -> Option<String> {
             let text = String::from_utf8_lossy(&buf[..n]).to_string();
             if text.contains(DISCOVERY_MAGIC) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(ip) = v.get("ip").and_then(|x| x.as_str()) {
+                    let ip = v
+                        .get("ip")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| {
+                            v.get("ips")
+                                .and_then(|x| x.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                        });
+                    if let Some(ip) = ip {
                         if !ip.is_empty() {
                             return Some(ip.to_string());
                         }
@@ -547,6 +556,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn run() {
     let http = reqwest::Client::builder()
+        .user_agent("MonitorSwitch/2.0")
         .build()
         .expect("无法创建 HTTP 客户端");
 
