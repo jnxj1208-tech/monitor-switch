@@ -45,6 +45,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": ["resources/executor/**"],
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

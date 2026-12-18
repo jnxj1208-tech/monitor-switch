@@ -1,6 +1,7 @@
 use std::fs;
-use std::net::UdpSocket;
+use std::net::{TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,9 @@ impl Default for Cfg {
 struct Shared {
     http: reqwest::Client,
     cfg: Mutex<Cfg>,
+    /// macOS 内置 Python 执行器子进程（sidecar），退出时回收
+    #[cfg(target_os = "macos")]
+    backend: Mutex<Option<std::process::Child>>,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -224,6 +228,69 @@ fn source_of(st: &AgentStatus) -> Option<String> {
         Some(1) => Some("mac".into()),
         Some(4) => Some("win".into()),
         _ => None,
+    }
+}
+
+/* ───────────────────── macOS 内置执行器 sidecar ───────────────────── */
+
+#[cfg(target_os = "macos")]
+fn port_alive() -> bool {
+    TcpStream::connect_timeout(
+        &"127.0.0.1:8000".parse().unwrap(),
+        Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_backend(app: &AppHandle, shared: &Shared) {
+    let res = match app.path().resource_dir() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let executor = res.join("executor");
+    let script = executor.join("server.py");
+    if !script.exists() {
+        return;
+    }
+    // 已有后端在跑（手动启动的旧服务 / 上一轮实例），不重复拉起
+    if port_alive() {
+        return;
+    }
+
+    let log_dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let _ = fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("backend.log");
+    let out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+    let err = out.as_ref().and_then(|f| f.try_clone().ok());
+
+    let mut cmd = Command::new("/usr/bin/python3");
+    cmd.arg(&script).current_dir(&executor);
+    if let Some(f) = out {
+        cmd.stdout(f);
+    }
+    if let Some(f) = err {
+        cmd.stderr(f);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            *shared.backend.lock().unwrap() = Some(child);
+        }
+        Err(e) => {
+            eprintln!("执行器拉起失败：{e}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn kill_backend(shared: &Shared) {
+    if let Some(mut c) = shared.backend.lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
@@ -488,7 +555,9 @@ fn hide_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle) {
+fn quit_app(app: AppHandle, shared: State<'_, Shared>) {
+    #[cfg(target_os = "macos")]
+    kill_backend(&shared);
     app.exit(0);
 }
 
@@ -564,6 +633,8 @@ pub fn run() {
         .manage(Shared {
             http,
             cfg: Mutex::new(Cfg::default()),
+            #[cfg(target_os = "macos")]
+            backend: Mutex::new(None),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -571,7 +642,16 @@ pub fn run() {
             *shared.cfg.lock().unwrap() = load_cfg(&handle);
 
             #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            {
+                use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+                handle.plugin(tauri_plugin_autostart::init(
+                    MacosLauncher::LaunchAgent,
+                    Some(vec![]),
+                ));
+                let _ = handle.autolaunch().enable();
+                spawn_backend(&handle, &shared);
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
 
             build_tray(&handle)?;
             show_window(&handle);
