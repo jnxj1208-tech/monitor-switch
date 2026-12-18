@@ -181,7 +181,7 @@ flowchart LR
 | 设置 | 开机自启、mDNS 开关、UDP 广播开关、云端地址与 TOKEN、日志级别 | 表单 |
 
 - 快捷键：`⌘1` 切 Mac、`⌘2` 切 Windows、`⌘P` 电源、`⌘R` 重连。
-- 菜单栏常驻状态项（模板图），关闭窗口不退出。
+- 菜单栏常驻托盘项（内嵌 32px 图标，随三端同一母版派生），关闭窗口不退出。
 - 切换中锁定全部控件，窗口高度固定，任何状态都不产生布局跳动。
 
 ### 5.3 本地 HTTP API（给 Win /iOS）
@@ -220,7 +220,7 @@ flowchart LR
 * 纯客户端：**不碰 DDC**，只对 Mac 的 `:8000` 发 HTTP。
 
 - 自建 UI：与 macOS 同构的 **Source Route** 主界面 + Sequence Meter + Power Pill + Status Rail（规格见 design.md §7–§8），设置页含手动填地址、清缓存、开机自启、日志。
-- 常驻托盘，托盘菜单：`切到 Mac` / `切到 Windows` / `关闭显示器` / `打开显示器` / `打开主界面` / `退出`。
+- 常驻托盘，托盘菜单：`切到 Mac` / `切到 Windows` / `关闭显示器` / `打开显示器` / `开机自启`（勾选态切换，macOS 写 LaunchAgent、Windows 写注册表 Run）/ `打开主界面` / `退出`。
 
 * 地址解析链（详见 §8.2）：**落盘缓存 → 直连探测 → 失败才拉云端 → 回写缓存**；可选最后用 UDP 广播 / 网段扫描兜底。
 
@@ -422,7 +422,7 @@ monitor-switch/
 ├── worker/                       # Cloudflare Worker（仅地址簿：/api/address · /register · /healthz）
 ├── packages/
 │   └── design-tokens/            # tokens.json / tokens.css（颜色/字阶/动效真源）
-├── assets/icons/                  # 应用图标母版与派生尺寸
+├── assets/icons/                  # app-icon.png 母版 + regenerate_icons.py（一次派生三端 icns/ico/iPhone 图标）
 ├── docs/
 │   ├── architecture.md            # 本文件（v2）
 │   ├── design.md                  # 设计规范（Instrument）

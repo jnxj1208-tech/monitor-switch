@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
@@ -603,24 +603,60 @@ fn show_window(app: &AppHandle) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri_plugin_autostart::ManagerExt;
+
     let to_mac = MenuItem::with_id(app, "to_mac", "切到 Mac", true, None::<&str>)?;
     let to_win = MenuItem::with_id(app, "to_win", "切到 Windows", true, None::<&str>)?;
     let power_off = MenuItem::with_id(app, "power_off", "关闭显示器", true, None::<&str>)?;
     let power_on = MenuItem::with_id(app, "power_on", "打开显示器", true, None::<&str>)?;
+
+    // 开机自启开关：勾选态反映当前注册状态
+    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+    let auto = CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "开机自启",
+        true,
+        autostart_on,
+        None::<&str>,
+    )?;
+    let auto_clone = auto.clone();
+
     let show = MenuItem::with_id(app, "show", "打开面板", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&to_mac, &to_win, &power_off, &power_on, &show, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &to_mac,
+            &to_win,
+            &power_off,
+            &power_on,
+            &auto,
+            &show,
+            &quit,
+        ],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .tooltip("显示器切换")
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
+        .on_menu_event(move |app, event| match event.id().as_ref() {
             "to_mac" => trigger(app, "/switch?action=mac"),
             "to_win" => trigger(app, "/switch?action=win"),
             "power_off" => trigger(app, "/power?state=off"),
             "power_on" => trigger(app, "/power?state=on"),
+            "autostart" => {
+                use tauri_plugin_autostart::ManagerExt;
+                let currently = auto_clone.is_checked().unwrap_or(false);
+                let _ = if currently {
+                    app.autolaunch().disable()
+                } else {
+                    app.autolaunch().enable()
+                };
+                let _ = auto_clone.set_checked(!currently);
+            }
             "show" => show_window(app),
             "quit" => app.exit(0),
             _ => {}
@@ -631,8 +667,20 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    // 显式内嵌托盘图标，避免回退到缺省占位图标；macOS 用模板图适配菜单栏深浅
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(icon) =
+            tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+        {
+            builder = builder.icon_templated(icon);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+            builder = builder.icon(icon);
+        }
     }
     builder.build(app)?;
     Ok(())
@@ -656,14 +704,18 @@ pub fn run() {
             let shared = app.state::<Shared>();
             *shared.cfg.lock().unwrap() = load_cfg(&handle);
 
-            #[cfg(target_os = "macos")]
             {
                 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
                 handle.plugin(tauri_plugin_autostart::init(
                     MacosLauncher::LaunchAgent,
                     Some(vec![]),
                 ));
+                // 首次安装默认开启开机自启，托盘菜单可随时切换
                 let _ = handle.autolaunch().enable();
+            }
+
+            #[cfg(target_os = "macos")]
+            {
                 spawn_backend(&handle, &shared);
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }

@@ -78,7 +78,7 @@ monitor-switch/
 ├── agent/address_sync.py      # Mac 地址守护：启动比对 + 仅变更推送
 ├── worker/                    # Cloudflare Worker（仅地址簿）
 ├── packages/design-tokens/     # 颜色 / 字阶 / 动效令牌单一真源
-├── assets/icons/              # 应用图标母版与派生尺寸
+├── assets/icons/              # app-icon.png 母版 + regenerate_icons.py（派生三端图标）
 ├── docs/                      # architecture / design / flow / troubleshooting
 ├── mac/                       # legacy：Python DDC 执行器、定制 ddcctl、v1 脚本
 ├── windows/                   # legacy：v1 嗅探脚本与打包产物

@@ -7,7 +7,8 @@ export default function TitleBar({ platform }: { platform: "mac" | "win" }) {
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
           <rect x="1.6" y="2.8" width="12.8" height="8.4" rx="1.8" stroke="currentColor" strokeWidth="1.1" />
           <path d="M5.4 13.4h5.2" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
-          <path d="M1 7h14" stroke="currentColor" strokeWidth="1.1" opacity=".45" />
+          <path d="M1 7h12.6" stroke="currentColor" strokeWidth="1.1" opacity=".45" />
+          <circle cx="14.2" cy="7" r="1.15" fill="var(--mac)" />
         </svg>
       </span>
 
