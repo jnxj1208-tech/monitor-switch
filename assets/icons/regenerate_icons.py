@@ -112,7 +112,8 @@ def main() -> None:
     DESKTOP.mkdir(parents=True, exist_ok=True)
 
     for name, size in DESKTOP_PNGS.items():
-        resize(master, size).save(DESKTOP / name)
+        # tauri-build 校验 bundle.icon 内的 PNG 必须为 RGBA
+        resize(master, size).convert("RGBA").save(DESKTOP / name)
 
     write_tray_template(master, DESKTOP / TRAY_TEMPLATE)
 
