@@ -55,7 +55,7 @@ def lan_ip() -> str | None:
 def http_json(url: str, payload: dict | None = None, token: str | None = None,
               timeout: float = 6.0) -> dict:
     data = None
-    headers = {"accept": "application/json"}
+    headers = {"accept": "application/json", "User-Agent": "MonitorSwitch/2.0"}
     if payload is not None:
         data = json.dumps(payload).encode()
         headers["content-type"] = "application/json"
@@ -79,10 +79,9 @@ class Syncer:
         self.port = int(conf.get("port") or 8000)
         self.pushed_ip: str | None = None
 
-    def cloud_ip(self) -> str | None:
+    def cloud_record(self) -> dict | None:
         try:
-            obj = http_json(self.worker + "/api/address")
-            return (obj.get("ip") or None)
+            return http_json(self.worker + "/api/address")
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
@@ -109,12 +108,15 @@ class Syncer:
         if not ip:
             log("读不到局域网地址，稍后重试")
         else:
-            remote = self.cloud_ip()
-            if remote == ip:
+            rec = self.cloud_record()
+            remote = (rec.get("ip") or None) if rec else None
+            stale = bool(rec and rec.get("stale", True))
+            if remote == ip and not stale:
                 self.pushed_ip = ip
                 log(f"云端已是 {ip}，无需推送")
             else:
-                log(f"云端 {remote or '空'} ≠ 本机 {ip}，推送一次")
+                reason = "记录过期" if stale else f"云端 {remote or '空'} ≠ 本机 {ip}"
+                log(f"{reason}，推送一次")
                 self.push(ip, "启动比对")
 
         while True:
