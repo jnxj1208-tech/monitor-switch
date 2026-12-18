@@ -248,10 +248,25 @@ fn spawn_backend(app: &AppHandle, shared: &Shared) {
         Ok(p) => p,
         Err(_) => return,
     };
-    let executor = res.join("executor");
+    // Tauri 不同打包版本保留的前缀可能不同，两个候选都探一下
+    let candidates = [
+        res.join("resources/executor"),
+        res.join("executor"),
+    ];
+    let executor = match candidates.into_iter().find(|p| p.join("server.py").exists()) {
+        Some(p) => p,
+        None => return,
+    };
     let script = executor.join("server.py");
-    if !script.exists() {
-        return;
+
+    // 打包拷贝后兜底保证 ddcctl 可执行
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ddc = executor.join("ddcctl");
+        if ddc.exists() {
+            let _ = fs::set_permissions(&ddc, fs::Permissions::from_mode(0o755));
+        }
     }
     // 已有后端在跑（手动启动的旧服务 / 上一轮实例），不重复拉起
     if port_alive() {

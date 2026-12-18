@@ -45,7 +45,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": ["resources/executor/**"],
+    "resources": [
+      "resources/executor/server.py",
+      "resources/executor/ddcctl"
+    ],
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

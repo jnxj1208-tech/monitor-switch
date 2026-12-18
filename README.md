@@ -27,7 +27,7 @@
 - 切到 Windows：**必须快速连续发送一整组输入码**（17 个码），单发会被显示器自动弹回 Mac，全程约 20–30 秒。
 - 切换期间**不能有并发的 DDC 读轮询**，否则会互相干扰导致偶发失败。
 
-v2 落地口径：**DDC 执行仍由 Mac 上既有 Python 服务（`mac/server.py`，legacy）完成**，沿用已验证的定制 `ddcctl`；Tauri / iOS 客户端只经局域网 `:8000` 发 HTTP，不直接调 DDC。
+v2 落地口径：**DDC 执行器（`server.py` + 定制 `ddcctl`）随 macOS `.app` 打包**，由 App 在启动时拉起为本地 sidecar，退出时回收；App 注册登录项开机自启。Windows / iOS 客户端只经局域网 `:8000` 发 HTTP，不直接调 DDC。
 
 ## 架构概览
 
@@ -37,9 +37,8 @@ flowchart TB
         WK["Worker switch.tiaogou.shop<br/>GET /api/address · POST /register · GET /healthz"]
     end
     subgraph MAC["Mac（唯一控制端）"]
-        EXE["Python 执行器 server.py :8000<br/>/status · /switch · /power"]
+        EXE["内置 Python 执行器 server.py :8000<br/>/status · /switch · /power"]
         AGT["agent/address_sync.py<br/>启动比对 · 仅 IP 变更推送"]
-        EXE --> AGT
     end
     WIN["Windows App（客户端）"]
     IOS["iPhone App（客户端）"]
@@ -90,5 +89,6 @@ monitor-switch/
 
 - 换一台显示器，输入码映射和「切 Windows 需要序列」的结论**不一定成立**，需要重新实测（方法见 [troubleshooting.md](docs/troubleshooting.md)）。
 - 三端安装包均**未签名**：macOS 首次右键打开；Windows 可能弹 SmartScreen；iOS 靠免费 Apple ID 7 天续签。
+- macOS 执行器调用系统 `/usr/bin/python3`（3.9+），不随包携带 Python；系统 Python 被移除时，App 会提示后端不可达。地址同步守护（`agent/address_sync.py`）是独立 LaunchAgent，与 App 自启互不依赖。
 - 切换后画面偏暗：多半是对比度 VCP `0x12` 被带偏到 0，执行 `ddcctl -d 1 -b 82 -c 50` 恢复（亮度 / 对比度按自己习惯调整）。
 - 关屏后显示器进入待机，DDC 回读仍可用，但单靠 DDC 唤醒不一定一次成功：`power_on` 会重试 `0xD6=1`，失败后让 Mac 屏幕休眠 → 唤醒一次促使 HDMI 重新握手。

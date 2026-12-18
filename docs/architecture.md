@@ -1,6 +1,6 @@
 # 系统架构 v2（三端独立产物）
 
-> 目标态架构文档。v2 落地现状：桌面端 Tauri v2 工程与 iOS SwiftUI 重写已完成；**Mac 侧 DDC 执行仍复用既有 Python `server.py`（v1 实测时序零改动）**，Tauri App 作为本地客户端壳；常驻地址守护由 `agent/address_sync.py` 承担。
+> 目标态架构文档。v2 落地现状：桌面端 Tauri v2 工程与 iOS SwiftUI 重写已完成；**Mac 侧 DDC 执行器（`server.py` + 定制 `ddcctl`）作为资源打进 `.app`，由 Rust 在 macOS 启动时拉起为 sidecar，退出时回收**；App 注册登录项开机自启；常驻地址守护由 `agent/address_sync.py` 承担。
 > 视觉与交互规范见 [design.md](design.md)：颜色/字阶/间距令牌、**文字系统（8 级字阶、数字与单位格式、混排规则）**、Source Route / Sequence Meter 等组件规格、状态矩阵、**动效系统（时长曲线令牌 + 逐交互规格 + 编排）**、交付资产与验收清单。
 > 硬件环境不变：MacBook Pro 走 HDMI1（唯一能写 DDC 的口）、Windows 台式机走 DP、HKC S2716Q、iPhone 13（iOS 18.7.7），同一局域网。
 
@@ -60,7 +60,7 @@ flowchart TB
     end
 
     subgraph MAC["Mac · 控制端（唯一能写 DDC）"]
-        subgraph EXE["Python 执行器（既有 server.py，复用 v1 实测时序）"]
+        subgraph EXE["内置 Python 执行器（随 App 打包，Rust 拉起）"]
             MAPI["本地 HTTP :8000<br/>/status · /switch · /power"]
             MMDNS["mDNS 应答 :5353（可选）"]
             MUSN["UDP 广播 :8001（可选）"]
@@ -132,7 +132,7 @@ flowchart TB
 
 * **前端**：React + TypeScript（`apps/desktop/src`），深色 UI 与现有网页风格保持一致；Windows /macOS 共用组件，按平台微调（窗口尺寸、托盘）。
 
-* **DDC 实现（v2 落地口径）**：DDC 执行仍由 Mac 上既有 Python 服务（`server.py`）完成，沿用已验证的定制 `ddcctl`（`-i` 输入源、`-P` 电源，`WIN_SEQUENCE` 序列不变），保证「Mac 侧能切 Windows」这一硬件特性零风险复现；Tauri 壳不直接 spawn ddcctl，只经 `127.0.0.1:8000` 发 HTTP。后续可把执行器迁进 Rust 直连 IOKit，减少外部依赖。
+* **DDC 实现（v2 落地口径）**：执行器 `server.py` + 定制 `ddcctl`（`-i` 输入源、`-P` 电源，`WIN_SEQUENCE` 序列不变）作为 `src-tauri/resources/executor/` 资源打包进 `.app`；Rust 在 macOS 启动时探测 `127.0.0.1:8000`，未占用才用 `/usr/bin/python3` 拉起，退出 App 时回收子进程。其余两端（Windows / iOS）只经 `127.0.0.1:8000` 发 HTTP，不直接调 DDC。后续可把执行器迁进 Rust 直连 IOKit，去掉 Python 依赖。
 
 * **iOS 保持 SwiftUI**：`apps/ios` 现有工程已能出 IPA 并装到 iPhone 13，不动技术栈，只改地址解析逻辑。
 
@@ -148,7 +148,7 @@ flowchart TB
 
 `mermaid
 flowchart LR
-    subgraph EXE["Python 执行器（既有 server.py）"]
+    subgraph EXE["内置 Python 执行器（随 App 打包）"]
         SRV["本地 HTTP :8000<br/>/status · /switch · /power"]
         MD["mDNS :5353（可选）"]
         BC["UDP 广播 :8001（可选）"]
