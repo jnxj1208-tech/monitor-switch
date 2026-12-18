@@ -2,6 +2,9 @@
 
 两台电脑共用一台显示器，不用按显示器上的物理按钮，在**网页 / 手机**上点一下就能切换输入源，还能远程**关闭 / 打开显示器**。
 
+> **v2 目标（设计中）**：三端独立产物 —— Mac .dmg、Windows NSIS .exe、iOS .ipa，各自内置自建 UI（Tauri v2 + SwiftUI），地址同步改为「Mac 启动拉一次 + IP 变化才推送」「客户端缓存优先 + 云端兜底」。
+> 架构见 [docs/architecture.md](docs/architecture.md)，视觉与交互规范见 [docs/design.md](docs/design.md)。当前仓库代码仍为 v1（Python 服务 + 网页 UI）。
+
 实测环境：**HKC S2716Q**（HDMI1 ← MacBook Pro，DP ← Windows 台式机），macOS + Windows 11 + iPhone，同一局域网。
 
 ## 为什么服务放在 Mac 上
@@ -39,7 +42,7 @@ flowchart LR
     PHONE -.->|"mDNS 解析 + HTTP"| SRV
 ```
 
-更多细节见 [docs/architecture.md](docs/architecture.md)（组件职责、端口协议、发现机制），切换流程见 [docs/flow.md](docs/flow.md)（流程图 + 时序图）。
+更多细节见 [docs/architecture.md](docs/architecture.md)（各端职责、端口协议、地址同步），视觉规范见 [docs/design.md](docs/design.md)，切换流程见 [docs/flow.md](docs/flow.md)。
 
 ## 快速开始
 
@@ -120,6 +123,7 @@ monitor-switch/
 │   └── 显示器切换-打开网页.cmd     # 桌面双击入口
 └── docs/
     ├── architecture.md           # 架构图 + 组件/端口/协议说明
+    ├── design.md                  # 设计规范（Instrument：颜色/字阶/动效令牌 + 组件 + 验收）
     ├── flow.md                   # 切换流程图 + 时序图
     └── troubleshooting.md        # 踩坑记录与排查手册
 ```

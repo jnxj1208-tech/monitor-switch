@@ -1,180 +1,211 @@
 import SwiftUI
 
-extension Color {
-    init(hex: UInt32) {
-        self.init(.sRGB,
-                  red: Double((hex >> 16) & 0xFF) / 255.0,
-                  green: Double((hex >> 8) & 0xFF) / 255.0,
-                  blue: Double(hex & 0xFF) / 255.0,
-                  opacity: 1.0)
-    }
-}
-
 struct ContentView: View {
     @StateObject private var client = MonitorClient()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showAddress = false
 
     var body: some View {
         ZStack {
-            Color(hex: 0x0f1220).ignoresSafeArea()
-            ScrollView {
-                card
-                    .padding(.horizontal, 16)
+            DS.C.bg0.ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                    .padding(.top, 6)
+
+                title
+                    .padding(.top, 16)
+
+                route
                     .padding(.top, 28)
-                    .padding(.bottom, 24)
+
+                SequenceMeter(progress: client.progress, total: client.total, busy: client.busy)
+                    .padding(.top, 22)
+
+                Spacer(minLength: 12)
+
+                if let notice = client.notice {
+                    InlineNotice(
+                        title: notice.title,
+                        detail: notice.detail,
+                        hint: notice.hint,
+                        kind: notice.kind == .danger ? .danger : .warn
+                    )
+                    .padding(.bottom, 14)
+                }
+
+                PowerPill(on: client.displayOn, busy: client.busy) {
+                    client.togglePower()
+                }
+
+                StatusRail(
+                    address: client.ip.isEmpty ? "—" : "\(client.ip):\(client.port)",
+                    latencyText: client.online ? "\(client.latencyMs) ms" : "离线",
+                    online: client.online,
+                    sourceLabel: client.addressSource
+                ) {
+                    showAddress = true
+                }
+                .padding(.top, 14)
+                .padding(.bottom, 4)
             }
+            .padding(.horizontal, DS.S.xl)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .preferredColorScheme(.dark)
+        .statusBarHidden(false)
         .onAppear { client.start() }
+        .onDisappear { client.stop() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { client.start() } else { client.stop() }
+        }
+        .sheet(isPresented: $showAddress) {
+            AddressSheet(client: client)
+                .presentationDetents([.height(340)])
+                .presentationDragIndicator(.visible)
+        }
     }
 
-    private var card: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("🖥️ 显示器切换")
-                .font(.system(size: 21, weight: .bold))
-                .foregroundColor(Color(hex: 0xe8eaf2))
+    // MARK: 顶部微标签
 
-            HStack(spacing: 8) {
-                pill(currentText, bad: false)
-                pill(powerText, bad: client.displayOn == false)
+    private var header: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(DS.C.accent(client.current))
+                .frame(width: 5, height: 5)
+                .shadow(color: DS.C.accent(client.current), radius: 4)
+                .animation(DS.M.standard, value: client.current)
+
+            Text("ACTIVE SOURCE")
+                .font(DS.F.micro)
+                .tracking(1.0)
+                .foregroundStyle(DS.C.txt3)
+
+            Spacer()
+
+            Button {
+                showAddress = true
+            } label: {
+                Text(client.addressSource)
+                    .font(DS.F.micro)
+                    .tracking(1.0)
+                    .foregroundStyle(DS.C.txt3)
             }
-            .padding(.top, 10)
+            .buttonStyle(.plain)
+        }
+        .frame(height: 14)
+    }
 
-            HStack(spacing: 6) {
-                Text("地址：\(client.addressInfo)")
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(hex: 0x8b90ad))
-                Button("刷新") {
-                    Task {
-                        await client.refreshAddress()
-                        await client.pollStatus()
+    // MARK: 名称与副信息
+
+    private var title: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(client.booting ? "正在查找 Mac…" : (client.current == .mac ? "MacBook Pro" : "DESKTOP-EFGUGLL"))
+                .font(DS.F.display(30))
+                .tracking(-0.66)
+                .foregroundStyle(client.booting ? DS.C.txt2 : DS.C.txt1)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+
+            Text(client.booting
+                 ? "缓存地址优先 · 连不上再取云端"
+                 : "\(client.current.port) · 1920×1080 · \(client.online ? "已连接" : "不可达")")
+                .font(DS.F.caption)
+                .foregroundStyle(DS.C.txt3)
+        }
+    }
+
+    // MARK: 竖向 Source Route
+
+    private var route: some View {
+        VStack(spacing: 0) {
+            SourceCard(source: .mac, active: client.current == .mac, dimmed: client.busy && client.current != .mac) {
+                client.switchTo(.mac)
+            }
+
+            connector
+
+            SourceCard(source: .win, active: client.current == .win, dimmed: client.busy && client.current != .win) {
+                client.switchTo(.win)
+            }
+        }
+    }
+
+    private var connector: some View {
+        ZStack {
+            Rectangle()
+                .fill(client.busy ? DS.C.accent(client.current).opacity(0.35) : DS.C.line1)
+                .frame(width: 1, height: 34)
+
+            Circle()
+                .fill(DS.C.accent(client.current))
+                .frame(width: 5, height: 5)
+                .shadow(color: DS.C.accent(client.current), radius: 6)
+                .offset(y: client.current == .mac ? -12 : 12)
+                .animation(.easeInOut(duration: DS.M.deliberate), value: client.current)
+        }
+        .frame(height: 34)
+    }
+}
+
+// MARK: - 地址抽屉
+
+struct AddressSheet: View {
+    @ObservedObject var client: MonitorClient
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack {
+            DS.C.bg1.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 16) {
+                Text("地址")
+                    .font(DS.F.micro)
+                    .tracking(1.0)
+                    .foregroundStyle(DS.C.txt3)
+
+                row("当前地址", client.ip.isEmpty ? "—" : "\(client.ip):\(client.port)")
+                row("来源", client.addressSource)
+                row("延迟", client.online ? "\(client.latencyMs) ms" : "离线")
+                row("轮询", client.busy ? "1.5 秒（切换中）" : "2.5 秒")
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 8) {
+                    Button {
+                        client.resync()
+                    } label: {
+                        Text("立即同步")
+                            .font(DS.F.label)
+                            .foregroundStyle(DS.C.txt1)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(DS.C.bg2)
+                            .clipShape(RoundedRectangle(cornerRadius: DS.R.control))
                     }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("关闭")
+                            .font(DS.F.label)
+                            .foregroundStyle(DS.C.txt2)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(DS.C.bg2)
+                            .clipShape(RoundedRectangle(cornerRadius: DS.R.control))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(Color(hex: 0x7aa2ff))
-                .buttonStyle(.plain)
             }
-            .padding(.top, 8)
-
-            actionButton("切到 Mac（HDMI1）", c1: 0x3b82f6, c2: 0x2563eb) { client.trigger("mac") }
-                .padding(.top, 22)
-            actionButton("切到 Windows（DP）", c1: 0x10b981, c2: 0x059669) { client.trigger("win") }
-                .padding(.top, 14)
-
-            HStack(spacing: 10) {
-                Rectangle().fill(Color(hex: 0x2a2f4a)).frame(height: 1)
-                Text("显示器电源")
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(hex: 0x8b90ad))
-                    .fixedSize()
-                Rectangle().fill(Color(hex: 0x2a2f4a)).frame(height: 1)
-            }
-            .padding(.top, 22)
-            .padding(.bottom, 12)
-
-            HStack(spacing: 12) {
-                smallButton("关闭显示器", c1: 0x475569, c2: 0x334155) { client.trigger("off") }
-                smallButton("打开显示器", c1: 0xf59e0b, c2: 0xd97706) { client.trigger("on") }
-            }
-
-            if client.busy && (client.action == "win" || client.action == "on") && client.total > 0 {
-                ProgressView(value: Double(client.progress), total: Double(client.total))
-                    .tint(Color(hex: 0x34d399))
-                    .padding(.top, 18)
-            }
-
-            Text(statusText)
-                .font(.system(size: 14))
-                .foregroundColor(Color(hex: 0xaeb3cf))
-                .frame(maxWidth: .infinity, alignment: .center)
-                .multilineTextAlignment(.center)
-                .padding(.top, 16)
-
-            Text("点按钮由手机直连局域网 Mac 执行")
-                .font(.system(size: 11))
-                .foregroundColor(Color(hex: 0x6b7090))
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.top, 10)
-        }
-        .padding(24)
-        .frame(maxWidth: 440)
-        .background(Color(hex: 0x1a1e33))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: Color.black.opacity(0.45), radius: 20, x: 0, y: 10)
-        .frame(maxWidth: .infinity)
-    }
-
-    private func actionButton(_ title: String, c1: UInt32, c2: UInt32, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 19)
-                .background(
-                    LinearGradient(colors: [Color(hex: c1), Color(hex: c2)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .disabled(client.busy)
-        .opacity(client.busy ? 0.55 : 1.0)
-    }
-
-    private func smallButton(_ title: String, c1: UInt32, c2: UInt32, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(
-                    LinearGradient(colors: [Color(hex: c1), Color(hex: c2)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .disabled(client.busy)
-        .opacity(client.busy ? 0.55 : 1.0)
-    }
-
-    private func pill(_ text: String, bad: Bool) -> some View {
-        Text(text)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundColor(bad ? Color(hex: 0xfca5a5) : Color(hex: 0xe8eaf2))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(bad ? Color(hex: 0x4c1d1d) : Color(hex: 0x2a2f4a))
-            .clipShape(Capsule())
-    }
-
-    private var currentText: String {
-        guard let c = client.current else { return "当前：未知" }
-        switch c {
-        case 1: return "当前：Mac"
-        case 4: return "当前：Windows"
-        default: return "当前：码\(c)"
+            .padding(DS.S.xl)
         }
     }
 
-    private var powerText: String {
-        switch client.displayOn {
-        case .some(true): return "屏幕：开"
-        case .some(false): return "屏幕：关"
-        case .none: return "屏幕：未知"
+    private func row(_ key: String, _ value: String) -> some View {
+        HStack {
+            Text(key).font(DS.F.caption).foregroundStyle(DS.C.txt2)
+            Spacer()
+            Text(value).font(DS.F.mono()).foregroundStyle(DS.C.txt1)
         }
-    }
-
-    private var statusText: String {
-        if let e = client.errorMessage { return e }
-        if client.busy {
-            if client.action == "win" && client.total > 0 {
-                return "正在切换 Windows… \(client.progress)/\(client.total)"
-            }
-            return MonitorClient.busyText(client.action ?? "")
-        }
-        return client.message
     }
 }
 

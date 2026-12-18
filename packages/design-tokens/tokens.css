@@ -1,0 +1,29 @@
+/* 由 packages/design-tokens/tokens.json 派生 · 唯一真源，组件内禁止硬编码颜色与时长 */
+:root {
+  --bg-0: #07080B;
+  --bg-1: #0D0F14;
+  --bg-2: #14171F;
+  --bg-3: #1A1E27;
+  --line-1: rgba(255,255,255,.07);
+  --line-2: rgba(255,255,255,.14);
+  --txt-1: #ECEEF4;
+  --txt-2: #9BA2B5;
+  --txt-3: #626A7E;
+  --mac: #6E9BFF;
+  --win: #2FD3A0;
+  --warn: #F0A93B;
+  --danger: #FF5C74;
+  --focus: rgba(110,155,255,.55);
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "MiSans", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, "Cascadia Mono", Menlo, monospace;
+
+  --dur-instant: 90ms;
+  --dur-quick: 140ms;
+  --dur-base: 200ms;
+  --dur-slow: 280ms;
+  --dur-deliberate: 420ms;
+  --ease-standard: cubic-bezier(.2,0,0,1);
+  --ease-enter: cubic-bezier(.05,.7,.1,1);
+  --ease-exit: cubic-bezier(.3,0,.8,.15);
+}

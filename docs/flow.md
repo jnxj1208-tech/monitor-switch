@@ -1,112 +1,186 @@
-# 切换流程
+# 运行流程 v2
 
-## 总体流程（从点按钮到画面切换）
+> 配套 [architecture.md](architecture.md)。v2 的核心变化：UI 内置到各端、Mac 不再周期上报、客户端缓存优先。
 
-```mermaid
-flowchart TD
-    A["用户在网页点『切到 Mac / 切到 Windows』"] --> B["GET /switch?action=mac|win"]
-    B --> C{"state.busy?"}
-    C -->|"是"| C1["返回 started=false<br/>页面提示切换进行中"] --> Z1["结束"]
-    C -->|"否"| D["置 busy=true<br/>记录 action / total"]
-    D --> E{"action"}
-    E -->|"mac"| F["ddcctl -d 1 -i 1<br/>单发输入码 1"]
-    F --> G["约 2 秒完成"]
-    E -->|"win"| H["按 WIN_SEQUENCE 依次发送 17 个输入码<br/>3,4,2,15,16,17,18,5,6,7,8,9,10,11,12,13,14<br/>每步间隔 1.2s"]
-    H --> I["每步更新 progress<br/>页面进度条实时刷新"]
-    I --> J["约 20–30 秒完成"]
-    G --> K["回读输入源确认 current"]
-    J --> K
-    K --> L["置 busy=false<br/>写 last_result / last_error"]
-    L --> M["页面轮询 /status 显示结果"]
-```
+---
 
-要点：
+## 1. Mac 启动与地址同步
 
-1. **切 Windows 必须发整组序列**，单发任何码都会被显示器弹回 Mac；序列是实测摸出来的，顺序和间隔（1.2s）都影响成功率。
-2. **busy 期间周期回读线程跳过 DDC 读**，避免读写并发把切换打崩。
-3. 页面每 1–2 秒轮询 `/status`，进度条 = `progress / total`。
-
-## 时序图（以 iPhone 切到 Windows 为例）
+### 1.1 时序
 
 ```mermaid
 sequenceDiagram
-    participant U as iPhone Safari
-    participant N as mDNS 应答器(Mac:5353)
-    participant H as HTTP 服务(Mac:8000)
-    participant S as 切换状态机
+    participant U as 用户
+    participant A as MonitorSwitch.app
+    participant F as synced.json
+    participant K as Worker /api/address
+    participant M as 本机网卡
+
+    U->>A: 启动
+    A->>F: 读 {lastPushIp, lastPushTs}
+    A->>M: 读当前局域网 IPv4（en0/en1）
+    A->>K: GET /api/address（本次启动唯一一次）
+    alt cloud.ip == 当前 IP
+        K-->>A: {ip, port, ts}
+        Note over A: 一致 → 不推送，直接进入监听态
+    else 不一致 / 400x 无记录 / 请求失败
+        K-->>A: 旧地址或错误
+        A->>K: POST /register（Bearer TOKEN）
+        K-->>A: {ok:true, ip}
+        A->>F: 写回 lastPushIp / lastPushTs
+    end
+    Note over A: 之后不再有任何周期请求
+    M->>A: IP 变化事件（NWPathMonitor / 5s 比对）
+    A->>K: POST /register（仅当 IP ≠ lastPushIp）
+    A->>F: 更新 lastPushIp
+```
+
+### 1.2 判定表
+
+| 本地缓存 lastPushIp | 云端 ip | 当前 IP | 动作 |
+|---|---|---|---|
+| 空 | 任意 | 任意 | GET → POST |
+| = 当前 IP | = 当前 IP | — | 只 GET，不 POST |
+| ≠ 当前 IP | = 当前 IP | — | 只 GET，更新本地记录，不 POST |
+| ≠ 当前 IP | ≠ 当前 IP | — | GET → POST 覆盖 |
+| 任意 | 404 无记录 | — | GET（404）→ POST |
+| 任意 | 请求超时 | — | 直接 POST（幂等，无需先 GET） |
+
+### 1.3 IP 变化触发
+
+```mermaid
+flowchart TD
+    A["监听态（无任何网络请求）"] --> B{"NWPathMonitor 路径变化?<br/>或 5s 比对发现 IPv4 变了?"}
+    B -->|"否"| A
+    B -->|"是"| C["重新取本机局域网 IPv4"]
+    C --> D{"IP == lastPushIp?"}
+    D -->|"是"| A
+    D -->|"否"| E["POST /register"]
+    E -->|"200"| F["更新 lastPushIp / lastPushTs"] --> A
+    E -->|"失败"| G["指数退避 1s/2s/4s… ≤60s 重试<br/>UI 标『待推送』"] --> E
+```
+
+> 睡眠唤醒、切换 Wi-Fi、插拔网线都会触发一次路径变化事件；这时代价仅一次 POST。
+
+---
+
+## 2. Windows 启动与连接
+
+```mermaid
+flowchart TD
+    A["双击 / 开机自启"] --> B["读 %APPDATA%\\MonitorSwitch\\cache.json"]
+    B --> C{"缓存存在?"}
+    C -->|"是"| D["GET http://<ip>:8000/health（1.5s）"]
+    D -->|"200"| E["进入主界面，展示 current / display_on"]
+    D -->|"超时 · 拒绝 · 非 200"| F["GET 云端 /api/address（5s）"]
+    C -->|"否"| F
+    F -->|"200"| G["写缓存并落盘（source=cloud）"] --> H["GET /health 复测"]
+    F -->|"失败"| I["（可选）UDP 8001 监听 3s → 失败则扫 /24 网段"]
+    H -->|"200"| E
+    H -->|"失败"| J["界面提示：Mac 服务未启动 / 不在同一 Wi-Fi<br/>提供『手动填地址』入口"]
+    I -->|"命中"| G
+    I -->|"未命中"| J
+```
+
+- 命中缓存后**完全不访问云端**，离线（仅局域网）也能用。
+- 托盘常驻：托盘菜单含「切到 Mac / 切到 Windows / 关屏 / 开屏 / 打开主界面 / 退出」。
+
+---
+
+## 3. iOS 启动与连接
+
+```mermaid
+flowchart TD
+    A["打开 App / 回到前台"] --> B["读 UserDefaults：lastIp / lastPort / lastSavedAt"]
+    B --> C{"有缓存?"}
+    C -->|"是"| D["GET http://<ip>:8000/health（1.5s）"]
+    D -->|"200"| E["进入主界面，开始前台轮询（2s）"]
+    D -->|"失败"| F["GET https://switch.tiaogou.shop/api/address"]
+    C -->|"否"| F
+    F -->|"200"| G["更新 UserDefaults 并落盘"] --> H["GET /health 复测"]
+    F -->|"失败"| I["提示：先用缓存地址尝试，或检查手机网络"]
+    H -->|"200"| E
+    H -->|"失败"| I
+    E --> J["进入后台 → 停止轮询<br/>回到前台 → 立即刷新一次"]
+```
+
+- 前台每 2 s 拉 `/health`（轻量），切 Windows 期间改拉 `/status` 显示进度。
+- 首次打开需允许「本地网络」权限，否则直连 `http://<ip>:8000` 会被系统拦。
+
+---
+
+## 4. 切换输入源
+
+```mermaid
+sequenceDiagram
+    participant U as 用户（任一客户端）
+    participant M as Mac :8000
+    participant S as 状态机
     participant D as ddcctl
-    participant M as 显示器
+    participant H as 显示器
 
-    U->>N: 查询 monitor-switch.local (A)
-    N-->>U: 192.168.0.199 (TTL 120s)
-    U->>N: 查询 AAAA
-    N-->>U: NOERROR / 0 答案（只有 IPv4，立即返回）
-    U->>H: GET /
-    H-->>U: 切换网页
-    U->>H: GET /switch?action=win
-    H->>S: start_switch("win")
-    S-->>H: started=true
-    H-->>U: {"ok":true,"started":true}
-    loop 17 个输入码，每步 1.2s
-        S->>D: ddcctl -d 1 -i <code>
-        D->>M: DDC/CI VCP 0x60 = <code>
-        S->>S: progress += 1
-        U->>H: GET /status（轮询）
-        H-->>U: progress / total → 进度条
+    U->>M: GET /switch?action=win
+    M->>S: 检查 busy
+    alt busy
+        S-->>U: {ok:true, started:false}
+    else 空闲
+        S-->>U: {ok:true, started:true}
+        loop 17 个输入码（每步 1.2s）
+            S->>D: ddcctl -d 1 -i <code>
+            D->>H: VCP 0x60 = code
+            S->>S: progress += 1
+            U->>M: GET /status（进度）
+        end
+        S->>D: 回读输入源
+        S->>S: busy=false, current=4
     end
-    M->>M: 输入源锁定 DP（Windows 画面出现）
-    S->>D: ddcctl -d 1 -i ?（回读确认）
-    D-->>S: current = 4
-    S->>S: busy=false, last_result=已切到 Windows
-    U->>H: GET /status
-    H-->>U: 显示「已切到 Windows」
 ```
 
-## 客户端发现服务的流程
+- 回 Mac：单发输入码 `1`，约 2 s。
+- 切 Windows：整组 `3,4,2,15,16,17,18,5,6,7,8,9,10,11,12,13,14`，约 20–30 s；期间**暂停周期回读**（并发 DDC 读会打断写入）。
+- 失败：`last_error` 记录，客户端提示「重试」（重发整组）。
+
+---
+
+## 5. 关闭 / 打开显示器
 
 ```mermaid
 flowchart TD
-    subgraph win["Windows 双击 显示器切换-打开网页.cmd"]
-        A1["启动 discover_monitor_switch.py --open --scan"] --> A2["监听 UDP 8001"]
-        A2 --> A3{"3 秒内收到广播?<br/>magic 校验 + host=mac"}
-        A3 -->|"是"| A6
-        A3 -->|"否"| A4["取本机网段前缀<br/>32 并发扫 x.x.x.1-254:8000"]
-        A4 --> A5["GET /status 校验<br/>ok=true 且含 busy 字段"]
-        A5 --> A6["webbrowser.open(url)"]
-    end
-    subgraph mac["Mac 双击 显示器切换-打开网页.command"]
-        B1["curl 127.0.0.1:8000/status"] --> B2{"在线?"}
-        B2 -->|"是"| B3["open http://本机IP:8000/"]
-        B2 -->|"否"| B4["python3 discover_monitor_switch.py --open --scan"]
-    end
-    subgraph ios["iPhone"]
-        C1["打开收藏的 monitor-switch.local:8000"] --> C2["iOS 系统 mDNS 解析<br/>（服务内置应答器响应）"] --> C3["加载切换网页"]
-    end
+    A["GET /power?state=off|on"] --> B{"busy?"}
+    B -->|"是"| C["started=false"]
+    B -->|"否"| D{"off / on"}
+    D -->|"off"| E["ddcctl -d 1 -P 4（0xD6=4 待机）<br/>2s 后回读 → display_on=false"]
+    D -->|"on"| F["ddcctl -d 1 -P 1（0xD6=1）<br/>每 1.2s 重试，最多 6 次"]
+    F --> G{"回读 0xD6=1?"}
+    G -->|"是"| H["display_on=true（约 3~6s）"]
+    G -->|"第 4 次仍失败"| I["pmset displaysleepnow → caffeinate -u<br/>让 HDMI 重新握手"] --> F
+    E --> J["busy=false + last_result"]
+    H --> J
 ```
 
-## 关闭 / 打开显示器流程
+---
 
-```mermaid
-flowchart TD
-    A["点『关闭显示器 / 打开显示器』"] --> B["GET /power?state=off|on"]
-    B --> C{"state.busy?"}
-    C -->|"是"| C1["started=false"]
-    C -->|"否"| D["启动后台线程"]
-    D --> E{"off / on"}
-    E -->|"off"| F["ddcctl -d 1 -P 4（VCP 0xD6=4 待机）<br/>等 2s 回读 → display_on=false"]
-    E -->|"on"| G["ddcctl -d 1 -P 1<br/>每 1.2s 重试，最多 6 次"]
-    G --> H{"回读 0xD6 = 1 ?"}
-    H -->|"是"| I["display_on=true，约 3~6s"]
-    H -->|"第 4 次仍失败"| J["pmset displaysleepnow → caffeinate -u<br/>（Mac 屏幕休眠再唤醒，促使 HDMI 重新握手）"]
-    J --> G
-    F --> K["busy=false + last_result"]
-    I --> K
-```
+## 6. 异常与降级矩阵
 
-要点：关屏后显示器进入待机，Mac 的 DDC 仍可回读/写入，但单次 `0xD6=1` 不一定立刻唤醒，所以用「重复发送 + 必要时屏幕休眠唤醒重握手」的组合，实测约 3~6 秒恢复。
+| 场景 | 表现 | 处理 |
+|---|---|---|
+| Mac App 未运行 | 客户端 `/health` 超时 | 拉云端仍拿到同一个 IP → 界面提示「Mac 服务未启动」；不自动重试打满 |
+| Mac 换了 IP | 缓存 `/health` 失败 | 拉云端拿新地址 → 覆盖缓存 → 复测 |
+| 云端不可达（无外网） | `GET /api/address` 失败 | 用缓存直连；仍失败则（可选）UDP 广播 / 网段扫描 |
+| Mac 睡眠 | `/health` 超时 | 提示「可能已睡眠」，可先 `/power?state=on`（待机下 DDC 仍响应） |
+| 切换失败（current 未变） | `last_error` 有值 | 客户端显示「重试」，整组重发 |
+| 动作进行中重复点击 | `started=false` | 按钮禁用 + 提示「切换进行中」 |
+| iPhone 未给本地网络权限 | 请求直接失败 | 引导去「设置 → 隐私与安全性 → 本地网络」开启 |
+| 免费签名到期（7 天） | App 打不开 | AltStore / SideStore 续签 |
 
-## 失败与重试
+---
 
-- `/switch` 在 busy 时返回 `started=false`，不会排队，用户等当前任务结束再点。
-- 序列发完但 `current` 不是预期值：`last_error` 记录，页面提示失败，可再点一次（实测重发一次基本都能成功）。
-- 服务重启后 `current` 由回读线程在 5 秒内补齐。
+## 7. 与 v1 流程的主要差异
+
+| 环节 | v1 | v2 |
+|---|---|---|
+| 打开界面 | 浏览器访问 Mac 网页 / 双击脚本 | 直接开各端 App 窗口 |
+| Mac 地址上报 | 每 30 s POST | 启动 GET 一次 + IP 变化才 POST |
+| Windows 取址 | 每次双击都 UDP 嗅探 + 扫网段 | 缓存直连优先，失败才云端，最后才嗅探 |
+| iOS 取址 | 每 30 s 拉云端 | 缓存直连优先，失败才拉云端 |
+| 界面来源 | Mac 下发 HTML | 各端本地渲染 |
