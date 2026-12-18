@@ -24,7 +24,9 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DDCCTL = "/usr/local/bin/ddcctl"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_LOCAL_DDCCTL = os.path.join(_HERE, "ddcctl")   # 带 -P（VCP 0xD6 电源）支持的定制版
+DDCCTL = _LOCAL_DDCCTL if os.path.exists(_LOCAL_DDCCTL) else "/usr/local/bin/ddcctl"
 HTTP_PORT = 8000
 DISCOVERY_PORT = 8001
 MAGIC = "MONITOR_SWITCH_DISCOVERY"
@@ -36,6 +38,9 @@ WORKER_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker
 # 切到 Windows 的可靠序列（实测两次成功，输入源稳定落在 4=DP/Windows）
 WIN_SEQUENCE = [3, 4, 2, 15, 16, 17, 18, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 STEP_DELAY = 1.2
+POWER_VCP = "214"        # 0xD6 电源模式
+POWER_ON = 1             # 开机
+POWER_OFF = 4            # 待机/关屏
 
 state = {
     "busy": False,
@@ -45,6 +50,7 @@ state = {
     "last_result": None,
     "last_error": None,
     "current": None,
+    "display_on": None,
 }
 lock = threading.Lock()
 
@@ -72,11 +78,37 @@ def ddc_set(code):
         pass
 
 
+def ddc_read_power():
+    """读取显示器电源状态（VCP 0xD6）：1=开，4=待机/关。失败返回 None。"""
+    try:
+        out = subprocess.run(
+            [DDCCTL, "-d", "1", "-P", "?"],
+            capture_output=True, text=True, timeout=8,
+        ).stdout
+        m = re.search(r"current:\s*(\d+)", out)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def ddc_set_power(value):
+    try:
+        subprocess.run(
+            [DDCCTL, "-d", "1", "-P", str(value)],
+            capture_output=True, text=True, timeout=8,
+        )
+    except Exception:
+        pass
+
+
 def refresh_current():
     cur = ddc_read_input()
+    pw = ddc_read_power()
     with lock:
         if cur is not None:
             state["current"] = cur
+        if pw is not None:
+            state["display_on"] = (pw == POWER_ON)
 
 
 def switch_to_mac():
@@ -129,12 +161,81 @@ def switch_to_win():
             state["busy"] = False
 
 
+def _resync_mac_display():
+    """让 Mac 的屏幕休眠再唤醒一次，促使 HDMI 重新握手（显示器待机后单靠 DDC 不一定能醒）。"""
+    try:
+        subprocess.run(["pmset", "displaysleepnow"], capture_output=True, timeout=5)
+        time.sleep(1.5)
+        subprocess.run(["caffeinate", "-u", "-t", "2"], capture_output=True, timeout=6)
+        time.sleep(2.0)
+    except Exception:
+        pass
+
+
+def power_off():
+    with lock:
+        state.update(busy=True, action="off", progress=1, total=1,
+                     last_result=None, last_error=None)
+    try:
+        ddc_set_power(POWER_OFF)
+        time.sleep(2.0)
+        pw = ddc_read_power()
+        with lock:
+            if pw is not None:
+                state["display_on"] = (pw == POWER_ON)
+            state["last_result"] = "显示器已关闭" if pw == POWER_OFF else f"已发送关屏（回读={pw}）"
+    except Exception as e:
+        with lock:
+            state["last_error"] = str(e)
+    finally:
+        with lock:
+            state["busy"] = False
+            state["progress"] = state["total"]
+
+
+def power_on():
+    with lock:
+        state.update(busy=True, action="on", progress=0, total=6,
+                     last_result=None, last_error=None)
+    try:
+        pw = ddc_read_power()
+        if pw != POWER_ON:
+            for i in range(1, 7):
+                ddc_set_power(POWER_ON)
+                with lock:
+                    state["progress"] = i
+                time.sleep(1.2)
+                pw = ddc_read_power()
+                if pw == POWER_ON:
+                    break
+                if i == 4:          # 重试几次还不行，做一次 Mac 屏幕休眠→唤醒
+                    _resync_mac_display()
+        with lock:
+            if pw is not None:
+                state["display_on"] = (pw == POWER_ON)
+            state["last_result"] = "显示器已打开" if pw == POWER_ON else f"已发送开屏（回读={pw}，请以屏幕为准）"
+    except Exception as e:
+        with lock:
+            state["last_error"] = str(e)
+    finally:
+        with lock:
+            state["busy"] = False
+            state["progress"] = state["total"]
+
+
+ACTIONS = {
+    "mac": switch_to_mac,
+    "win": switch_to_win,
+    "off": power_off,
+    "on": power_on,
+}
+
+
 def start_switch(action):
     with lock:
         if state["busy"]:
             return False
-    t = threading.Thread(target=switch_to_mac if action == "mac" else switch_to_win,
-                         daemon=True)
+    t = threading.Thread(target=ACTIONS[action], daemon=True)
     t.start()
     return True
 
@@ -191,51 +292,74 @@ HTML = """<!DOCTYPE html>
   .card { width:min(440px,92vw); background:#1a1e33; border-radius:20px; padding:32px 28px;
           box-shadow:0 20px 60px rgba(0,0,0,.45); }
   h1 { font-size:20px; margin:0 0 4px; }
-  .sub { color:#8b90ad; font-size:13px; margin-bottom:24px; }
+  .sub { color:#8b90ad; font-size:13px; margin-bottom:24px; line-height:1.9; }
   .btn { width:100%; border:none; border-radius:14px; padding:20px; font-size:18px; font-weight:600;
          cursor:pointer; margin-bottom:14px; transition:.15s; color:#fff; }
   .btn:active { transform:scale(.98); }
   .mac { background:linear-gradient(135deg,#3b82f6,#2563eb); }
   .win { background:linear-gradient(135deg,#10b981,#059669); }
   .btn:disabled { opacity:.5; cursor:default; }
+  .divider { display:flex; align-items:center; gap:10px; color:#8b90ad; font-size:12px; margin:6px 0 14px; }
+  .divider::before,.divider::after { content:""; flex:1; height:1px; background:#2a2f4a; }
+  .row { display:flex; gap:12px; }
+  .sbtn { flex:1; border:none; border-radius:14px; padding:15px 10px; font-size:15px; font-weight:600;
+          cursor:pointer; transition:.15s; color:#fff; margin-bottom:14px; }
+  .sbtn:active { transform:scale(.98); }
+  .off { background:linear-gradient(135deg,#475569,#334155); }
+  .on { background:linear-gradient(135deg,#f59e0b,#d97706); }
+  .sbtn:disabled { opacity:.5; cursor:default; }
   .status { margin-top:8px; font-size:14px; color:#aeb3cf; min-height:22px; text-align:center; }
   .bar { height:8px; background:#2a2f4a; border-radius:6px; overflow:hidden; margin-top:14px; display:none; }
   .bar > i { display:block; height:100%; width:0; background:linear-gradient(90deg,#10b981,#34d399); transition:.3s; }
   .pill { display:inline-block; padding:3px 10px; border-radius:20px; background:#2a2f4a; font-size:12px; }
+  .pill.offp { background:#4c1d1d; color:#fca5a5; }
 </style>
 </head>
 <body>
 <div class="card">
   <h1>🖥️ 显示器切换</h1>
-  <div class="sub">HKC S2716Q · 由 Mac 可靠控制 · <span class="pill" id="cur">读取中…</span></div>
+  <div class="sub">HKC S2716Q · 由 Mac 可靠控制<br><span class="pill" id="cur">读取中…</span> <span class="pill" id="pwr">屏幕…</span></div>
   <button class="btn mac" id="bmac" onclick="sw('mac')">切到 Mac（HDMI1）</button>
   <button class="btn win" id="bwin" onclick="sw('win')">切到 Windows（DP）</button>
+  <div class="divider">显示器电源</div>
+  <div class="row">
+    <button class="sbtn off" id="boff" onclick="sw('off')">关闭显示器</button>
+    <button class="sbtn on" id="bon" onclick="sw('on')">打开显示器</button>
+  </div>
   <div class="bar" id="bar"><i id="fill"></i></div>
   <div class="status" id="st">就绪</div>
 </div>
 <script>
 const NAME={1:'Mac',4:'Windows'};
+const BUSY_TXT={mac:'正在切换到 Mac…',win:'正在切换（约 20 秒，请勿操作）…',off:'正在关闭显示器…',on:'正在唤醒显示器…'};
+const BTNS=['bmac','bwin','boff','bon'];
+function lock(v){ BTNS.forEach(id=>document.getElementById(id).disabled=v); }
 async function sw(a){
-  document.getElementById('bmac').disabled=true;
-  document.getElementById('bwin').disabled=true;
-  document.getElementById('st').textContent = a==='win' ? '正在切换（约 20 秒，请勿操作）…' : '正在切换…';
+  lock(true);
+  document.getElementById('st').textContent = BUSY_TXT[a]||'处理中…';
   if(a==='win'){document.getElementById('bar').style.display='block';}
-  await fetch('/switch?action='+a);
+  await fetch(a==='off'||a==='on' ? '/power?state='+a : '/switch?action='+a);
   poll();
+}
+function render(s){
+  const cur=document.getElementById('cur');
+  cur.textContent = s.current!=null ? ('当前：'+(NAME[s.current]||('码'+s.current))) : '当前：未知';
+  const pwr=document.getElementById('pwr');
+  if(s.display_on===true){ pwr.textContent='屏幕：开'; pwr.className='pill'; }
+  else if(s.display_on===false){ pwr.textContent='屏幕：关'; pwr.className='pill offp'; }
+  else { pwr.textContent='屏幕：未知'; pwr.className='pill'; }
 }
 async function poll(){
   try{
     const r=await fetch('/status'); const s=await r.json();
-    const cur=document.getElementById('cur');
-    cur.textContent = s.current!=null ? ('当前：'+(NAME[s.current]||('码'+s.current))) : '当前：未知';
+    render(s);
     if(s.busy){
       document.getElementById('st').textContent = s.action==='win'
-        ? `正在切换 Windows… ${s.progress}/${s.total}` : '正在切换 Mac…';
-      if(s.total>0){document.getElementById('fill').style.width=(100*s.progress/s.total)+'%';}
+        ? `正在切换 Windows… ${s.progress}/${s.total}` : (BUSY_TXT[s.action]||'处理中…');
+      if(s.total>0 && (s.action==='win'||s.action==='on')){document.getElementById('fill').style.width=(100*s.progress/s.total)+'%';}
       setTimeout(poll,600);
     }else{
-      document.getElementById('bmac').disabled=false;
-      document.getElementById('bwin').disabled=false;
+      lock(false);
       document.getElementById('fill').style.width='100%';
       document.getElementById('st').textContent = s.last_error ? ('出错：'+s.last_error) : (s.last_result||'就绪');
       setTimeout(()=>{document.getElementById('bar').style.display='none';},1500);
@@ -247,6 +371,7 @@ poll();
 </script>
 </body>
 </html>"""
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -278,6 +403,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({"ok": False, "error": "action 须为 mac 或 win"}))
                 return
             started = start_switch(action)
+            self._send(200, json.dumps({"ok": True, "started": started,
+                                        "busy": not started}, ensure_ascii=False))
+        elif path == "/power":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            st = dict(p.split("=", 1) for p in qs.split("&") if "=" in p).get("state")
+            if st not in ("off", "on"):
+                self._send(400, json.dumps({"ok": False, "error": "state 须为 off 或 on"}))
+                return
+            started = start_switch(st)
             self._send(200, json.dumps({"ok": True, "started": started,
                                         "busy": not started}, ensure_ascii=False))
         else:

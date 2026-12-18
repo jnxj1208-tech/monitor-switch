@@ -1,0 +1,15 @@
+--- a/src/ddcctl.m	2026-12-18 16:37:56
++++ b/src/ddcctl.m	2026-12-18 16:34:27
+@@ -340,6 +340,12 @@
+                 i++;
+                 if (i >= argc) break;
+                 [actions setObject:@[@COLOR_PRESET_C, [[NSString alloc] initWithUTF8String:argv[i]]] forKey:@"preset_c"];
++            }
++
++            else if (!strcmp(argv[i], "-P")) { // raw VCP DPMS 0xD6: 1=on, 4=standby, 5=off, "?"=query
++                i++;
++                if (i >= argc) break;
++                [actions setObject:@[@DPMS, [[NSString alloc] initWithUTF8String:argv[i]]] forKey:@"P"];
+             }
+ 
+             else if (!strcmp(argv[i], "-i")) {

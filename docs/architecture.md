@@ -11,13 +11,13 @@ flowchart TB
     end
 
     subgraph mac["Mac · 控制端 server.py"]
-        H["HTTP 服务 :8000<br/>/ 网页 · /status · /switch"]
-        S["切换状态机<br/>busy / progress / current"]
+        H["HTTP 服务 :8000<br/>/ 网页 · /status · /switch · /power"]
+        S["切换状态机<br/>busy / progress / current / display_on"]
         B["UDP 广播器 :8001<br/>每 2s 广播服务地址"]
         D["mDNS 应答器 :5353<br/>monitor-switch.local → 本机 IP"]
-        R["周期回读线程<br/>每 5s 读输入源（busy 时跳过）"]
+        R["周期回读线程<br/>每 5s 读输入源 + 电源状态（busy 时跳过）"]
         H --> S
-        S -->|"subprocess"| C["ddcctl -d 1 -i <code>"]
+        S -->|"subprocess"| C["ddcctl -d 1 -i <code><br/>ddcctl -d 1 -P <1|4>"]
         R --> C
     end
 
@@ -34,11 +34,11 @@ flowchart TB
 
 | 组件 | 位置 | 职责 | 关键点 |
 |---|---|---|---|
-| HTTP 服务 | Mac :8000 | 网页 UI + `/status` + `/switch` | `ThreadingHTTPServer`，局域网任意设备可访问 |
+| HTTP 服务 | Mac :8000 | 网页 UI + `/status` + `/switch` + `/power` | `ThreadingHTTPServer`，局域网任意设备可访问 |
 | 切换状态机 | server.py 内 | 串行执行切换，维护 `busy/progress/total/current` | 同一时刻只允许一个切换任务；`/switch` 在 busy 时拒绝 |
 | UDP 广播器 | Mac :8001 | 每 2 秒向 `255.255.255.255:8001` 广播服务地址 | 载荷 JSON：`magic/url/ips/host`，`magic=MONITOR_SWITCH_DISCOVERY` |
 | mDNS 应答器 | Mac :5353 | 应答 `monitor-switch.local` 与本机 `.local` 名的 A 查询 | 自实现极简 DNS 应答（约 100 行）；AAAA 查询回 NOERROR/0 答案，避免客户端等 IPv6 超时 |
-| 周期回读 | server.py 内 | 每 5 秒 `ddcctl -i ?` 刷新 `current` | **busy 时必须跳过**——并发 DDC 读会干扰写入导致切换失败 |
+| 周期回读 | server.py 内 | 每 5 秒 `ddcctl -i ?` / `-P ?` 刷新 `current` 与 `display_on` | **busy 时必须跳过**——并发 DDC 读会干扰写入导致切换失败 |
 | Windows 嗅探 | windows/*.py | 监听 UDP 8001 → 3 秒收不到再扫 `192.168.0.1-254:8000` | 命中后校验 `/status` 含 `busy` 字段，防止连到旧版服务 |
 | Mac 桌面入口 | mac/*.command | 本机 `/status` 在线 → 直接 open；否则嗅探 | 服务常驻时零等待 |
 
@@ -49,7 +49,7 @@ flowchart TB
 | 8000 | TCP/HTTP | 客户端 → Mac | 网页与切换 API |
 | 8001 | UDP 广播 | Mac → 全网段 | 服务发现（电脑端嗅探脚本用） |
 | 5353 | UDP 组播 224.0.0.251 | iPhone ↔ Mac | mDNS 域名解析（手机端用） |
-| — | DDC/CI (I²C over HDMI) | Mac → 显示器 | VCP `0x60` 输入源、`0x10` 亮度、`0x12` 对比度 |
+| — | DDC/CI (I²C over HDMI) | Mac → 显示器 | VCP `0x60` 输入源、`0xD6` 电源模式（1=开 4=待机）、`0x10` 亮度、`0x12` 对比度 |
 
 ## 三种发现机制的分工
 

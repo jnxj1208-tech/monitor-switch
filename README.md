@@ -1,6 +1,6 @@
 # monitor-switch · 局域网显示器输入源软切换
 
-两台电脑共用一台显示器，不用按显示器上的物理按钮，在**网页 / 手机**上点一下就能切换输入源。
+两台电脑共用一台显示器，不用按显示器上的物理按钮，在**网页 / 手机**上点一下就能切换输入源，还能远程**关闭 / 打开显示器**。
 
 实测环境：**HKC S2716Q**（HDMI1 ← MacBook Pro，DP ← Windows 台式机），macOS + Windows 11 + iPhone，同一局域网。
 
@@ -53,7 +53,9 @@ chmod +x 启动服务.command
 ./启动服务.command        # 或 python3 server.py
 ```
 
-启动后自动打开网页 `http://<Mac_IP>:8000/`，两个按钮：**切到 Mac** / **切到 Windows**（带进度条）。
+启动后自动打开网页 `http://<Mac_IP>:8000/`，两个大按钮：**切到 Mac** / **切到 Windows**（带进度条），下方还有 **关闭显示器** / **打开显示器** 两个电源按钮。
+
+> 电源控制走 DDC 的 VCP `0xD6`，官方 ddcctl 没有该参数，仓库 `mac/` 下已带定制版 `ddcctl`（`server.py` 优先用同目录这份）。需要重建时运行 `mac/build-ddcctl.sh`（补丁见 `mac/ddcctl-power.patch`，仅 Intel Mac）。
 
 ### 2. Windows（客户端）
 
@@ -90,11 +92,13 @@ mDNS 首次解析慢，可改用 Worker 做「地址簿」：
 | 路径 | 说明 |
 |---|---|
 | `GET /` | 可视化切换网页（深色 UI，双按钮 + 进度条） |
-| `GET /status` | JSON：`busy / action / progress / total / last_result / current / ok` |
+| `GET /status` | JSON：`busy / action / progress / total / last_result / current / display_on / ok` |
 | `GET /switch?action=mac` | 切到 Mac（HDMI1，输入码 1，约 2 秒） |
 | `GET /switch?action=win` | 切到 Windows（DP，序列码，约 20–30 秒） |
+| `GET /power?state=off` | 关闭显示器（VCP `0xD6 = 4` 待机，当前显示 Mac 或 Windows 都生效） |
+| `GET /power?state=on` | 打开显示器（`0xD6 = 1`，必要时自动重试并让 Mac 屏幕休眠→唤醒一次促使 HDMI 重新握手，约 3–15 秒） |
 
-`current`：`1` = Mac，`4` = Windows。
+`current`：`1` = Mac，`4` = Windows；`display_on`：`true` 屏幕开，`false` 屏幕关。
 
 ## 目录结构
 
@@ -102,6 +106,9 @@ mDNS 首次解析慢，可改用 Worker 做「地址簿」：
 monitor-switch/
 ├── mac/                          # 控制端（唯一能发 DDC 的机器）
 │   ├── server.py                 # HTTP 8000 + UDP 8001 广播 + mDNS 5353 应答 + 网页 UI
+│   ├── ddcctl                    # 定制版 ddcctl（新增 -P，支持 VCP 0xD6 开关屏）
+│   ├── ddcctl-power.patch        # 相对 kfix/ddcctl v1 的补丁
+│   ├── build-ddcctl.sh           # 重新编译定制版 ddcctl
 │   ├── 启动服务.command           # 双击启动（自动杀旧进程）
 │   ├── discover_monitor_switch.py# 嗅探脚本（服务没起时兜底找地址）
 │   └── 显示器切换-打开网页.command # 桌面入口：本机在线直开，否则嗅探
@@ -119,3 +126,4 @@ monitor-switch/
 - 换一台显示器，输入码映射和「切 Windows 需要序列」的结论**不一定成立**，需要重新实测（方法见 troubleshooting）。
 - Mac 重启后需重新双击 `启动服务.command`（未做开机自启）。
 - 切换后画面偏暗：多半是对比度 VCP `0x12` 被带偏到 0，执行 `ddcctl -d 1 -b 82 -c 50` 恢复（亮度/对比度按自己习惯调整）。
+- 关屏后显示器进入待机，DDC 回读仍可用，但单靠 DDC 唤醒不一定一次成功：`power_on` 会重试 `0xD6=1`，并在第 4 次失败后让 Mac 屏幕休眠→唤醒一次（`pmset displaysleepnow` + `caffeinate -u`）促使 HDMI 重新握手。

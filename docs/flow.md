@@ -84,6 +84,27 @@ flowchart TD
     end
 ```
 
+## 关闭 / 打开显示器流程
+
+```mermaid
+flowchart TD
+    A["点『关闭显示器 / 打开显示器』"] --> B["GET /power?state=off|on"]
+    B --> C{"state.busy?"}
+    C -->|"是"| C1["started=false"]
+    C -->|"否"| D["启动后台线程"]
+    D --> E{"off / on"}
+    E -->|"off"| F["ddcctl -d 1 -P 4（VCP 0xD6=4 待机）<br/>等 2s 回读 → display_on=false"]
+    E -->|"on"| G["ddcctl -d 1 -P 1<br/>每 1.2s 重试，最多 6 次"]
+    G --> H{"回读 0xD6 = 1 ?"}
+    H -->|"是"| I["display_on=true，约 3~6s"]
+    H -->|"第 4 次仍失败"| J["pmset displaysleepnow → caffeinate -u<br/>（Mac 屏幕休眠再唤醒，促使 HDMI 重新握手）"]
+    J --> G
+    F --> K["busy=false + last_result"]
+    I --> K
+```
+
+要点：关屏后显示器进入待机，Mac 的 DDC 仍可回读/写入，但单次 `0xD6=1` 不一定立刻唤醒，所以用「重复发送 + 必要时屏幕休眠唤醒重握手」的组合，实测约 3~6 秒恢复。
+
 ## 失败与重试
 
 - `/switch` 在 busy 时返回 `started=false`，不会排队，用户等当前任务结束再点。
