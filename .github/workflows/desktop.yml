@@ -18,13 +18,15 @@ jobs:
       matrix:
         include:
           - label: macOS (universal dmg)
-            os: macos-14
+            os: macos-15
             bundles: dmg
-            target: universal-apple-darwin
+            tauri_target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
           - label: Windows (NSIS exe)
             os: windows-latest
             bundles: nsis
-            target: ""
+            tauri_target: ""
+            rust_targets: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -36,7 +38,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -54,8 +56,8 @@ jobs:
         working-directory: apps/desktop
         shell: bash
         run: |
-          if [ -n "${{ matrix.target }}" ]; then
-            npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          if [ -n "${{ matrix.tauri_target }}" ]; then
+            npx tauri build --target ${{ matrix.tauri_target }} --bundles ${{ matrix.bundles }}
           else
             npx tauri build --bundles ${{ matrix.bundles }}
           fi
