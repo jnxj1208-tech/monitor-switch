@@ -18,6 +18,7 @@
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -55,10 +56,11 @@ struct Inner {
 
 struct WinState {
     inner: Mutex<Inner>,
+    log_path: Option<PathBuf>,
 }
 
 impl WinState {
-    fn new() -> Self {
+    fn new(log_path: Option<PathBuf>) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 busy: false,
@@ -70,6 +72,19 @@ impl WinState {
                 current: Some(4),
                 display_on: Some(true),
             }),
+            log_path,
+        }
+    }
+
+    fn log(&self, message: &str) {
+        if let Some(path) = &self.log_path {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{message}");
+            }
         }
     }
 
@@ -229,7 +244,7 @@ fn enumerate_physical_monitors() -> PhysicalMonitorList {
     list
 }
 
-fn read_vcp(handle: *mut c_void, code: u8) -> Option<u32> {
+fn read_vcp(handle: *mut c_void, code: u8) -> Result<u32, i32> {
     let mut vcp_type: u32 = 0;
     let mut current: u32 = 0;
     let mut maximum: u32 = 0;
@@ -243,49 +258,62 @@ fn read_vcp(handle: *mut c_void, code: u8) -> Option<u32> {
         )
     };
     if ok != 0 {
-        Some(current)
+        Ok(current)
     } else {
-        None
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     }
 }
 
 /// 单向切到 Mac：通过 dxva2 写 VCP `0x60=1`（HDMI1）。
 /// 切换后 Windows 侧无法再用 `0x60=4` 切回 DP，这是硬件/驱动实测限制。
-fn switch_to_mac() -> Result<(), String> {
+fn switch_to_mac() -> Result<String, String> {
     let monitors = enumerate_physical_monitors();
     if monitors.0.is_empty() {
         return Err("未找到可控显示器（请确认显示器已连接）".into());
     }
 
-    // 优先选当前输入为 DP（0x60=4）的物理显示器；读不到时退回第一台
-    let mut target = monitors.0[0];
-    let mut already_mac = false;
+    // 先读 VCP 0x60 确认 DDC 通道健康，并优先选当前输入为 DP（0x60=4）的显示器。
+    // 如果所有显示器都读失败，说明 Windows DDC 已卡死（常见 -1071241847），
+    // 此时 SetVCPFeature 仍可能返回成功但不会真正切换，不能当成功上报。
+    let mut readings: Vec<Result<u32, i32>> = Vec::new();
+    let mut target: Option<*mut c_void> = None;
     for &handle in &monitors.0 {
-        match read_vcp(handle, VCP_INPUT_SOURCE) {
-            Some(INPUT_DISPLAYPORT_WIN) => {
-                target = handle;
+        let res = read_vcp(handle, VCP_INPUT_SOURCE);
+        readings.push(res);
+        match res {
+            Ok(INPUT_HDMI1_MAC) => {
+                return Ok(format!("VCP 0x60 已是 HDMI1（readings={readings:?}）"));
+            }
+            Ok(INPUT_DISPLAYPORT_WIN) => {
+                target = Some(handle);
                 break;
             }
-            Some(INPUT_HDMI1_MAC) => {
-                target = handle;
-                already_mac = true;
-                break;
+            Ok(_) => {
+                if target.is_none() {
+                    target = Some(handle);
+                }
             }
-            _ => {}
+            Err(_) => {}
         }
     }
-    if already_mac {
-        return Ok(());
-    }
+    let Some(target) = target else {
+        let err = readings
+            .first()
+            .and_then(|r| r.as_ref().err().copied())
+            .unwrap_or(0);
+        return Err(format!(
+            "读取显示器 DDC 0x60 失败（错误码 {err}，readings={readings:?}）；显示器 DDC 可能卡住，请按显示器电源键重启一次后再试"
+        ));
+    };
 
     let ok = unsafe { SetVCPFeature(target, VCP_INPUT_SOURCE, INPUT_HDMI1_MAC) };
     if ok != 0 {
-        Ok(())
+        Ok(format!("SetVCPFeature(0x60,1) 返回成功（readings={readings:?}）"))
     } else {
         let err = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(0);
-        Err(format!("写入显示器输入源失败（错误码 {err}）"))
+        Err(format!("写入显示器输入源失败（错误码 {err}，readings={readings:?}）"))
     }
 }
 
@@ -322,16 +350,19 @@ fn spawn_switch(state: Arc<WinState>, target: String) {
     thread::spawn(move || {
         if target == "mac" {
             let result = switch_to_mac();
+            state.log(&format!("switch mac: {result:?}"));
             thread::sleep(Duration::from_millis(300));
             match result {
-                Ok(()) => {
+                Ok(detail) => {
                     {
                         let mut g = state.inner.lock().unwrap();
                         g.current = Some(1);
                     }
                     finish_action(
                         &state,
-                        Some("已切换到 Mac（HDMI 1）；Windows 无法切回，请使用 Mac 端或显示器 OSD 切回 Windows".into()),
+                        Some(format!(
+                            "已切换到 Mac（HDMI 1）；Windows 无法切回，请使用 Mac 端或显示器 OSD 切回 Windows（{detail}）"
+                        )),
                         None,
                     );
                 }
@@ -525,7 +556,11 @@ pub fn start(app: &AppHandle) {
         }
     };
     log(app, &format!("Windows 后端已启动：0.0.0.0:{HTTP_PORT}"));
-    let state = Arc::new(WinState::new());
+    let log_path = app.path().app_config_dir().ok().map(|dir| {
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("backend.log")
+    });
+    let state = Arc::new(WinState::new(log_path));
     thread::spawn(move || {
         for conn in listener.incoming() {
             match conn {

@@ -46,6 +46,8 @@
 
 **Windows 写 `0x60` 的补充实测**：`SetVCPFeature(0x60, 4)`（当前输入值）返回成功，写入后立即回读会短暂失败，等待约 2–3 秒后可读回 `4`。`SetVCPFeature(0x60, 1)` 确实把显示器切到了 Mac 的 HDMI1（Mac 画面出现），但 Windows 侧显示器枚举与 2560×1440 分辨率保持不变，DDC 所有 VCP 回读持续报 `-1071241847`，且 `SetVCPFeature(0x60, 4)` 虽返回成功也不能切回 DP——只能靠 Mac 端或 OSD 切回。因此 Windows 后端只为 `action=mac` 保留 dxva2 `0x60=1` 单向切换，`action=win` 直接返回不支持；电源控制仍只用 `SC_MONITORPOWER`，主控制通道仍是 Mac 的 HDMI。
 
+**DDC 卡死时的保护**：Windows 后端在切到 Mac 前会先回读 VCP `0x60`；如果所有物理显示器都读失败（常见 `-1071241847`），说明 DDC 通道已卡住，此时 `SetVCPFeature` 可能仍返回成功但不会实际切换，因此后端直接报错并在 `%APPDATA%\MonitorSwitch\backend.log` 记录 `switch mac: Err(...)`，不再假报成功。恢复方法：按显示器电源键重启一次，或先用 Mac 端切换一次；DDC 读回恢复后再点 Mac。
+
 ## 5. 切换后画面偏暗 → 查对比度，不是亮度
 
 - 实测亮度 `0x10` 一直是 82 没动，但对比度 `0x12` 会莫名掉到 **0**。
