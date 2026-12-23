@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
-import type { AppState, SyncInfo } from "../lib/types";
+import type { AppState } from "../lib/types";
 
 interface Props {
   open: boolean;
@@ -10,15 +10,26 @@ interface Props {
 
 const SRC_LABEL: Record<string, string> = {
   local: "本机回环",
+  "local-win": "Windows 本机备用",
   cache: "本地缓存",
-  cloud: "云端记录",
+  tailscale: "Tailscale 自动发现",
+  lan: "局域网发现",
   manual: "手动指定",
   none: "尚未解析",
 };
 
 export default function AddressDrawer({ open, state, onClose }: Props) {
-  const [sync, setSync] = useState<SyncInfo | null>(null);
+  const [host, setHost] = useState("");
+  const [port, setPort] = useState("8000");
   const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setHost(state?.host ?? "");
+    setPort(String(state?.port || 8000));
+    setMsg(null);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -27,36 +38,54 @@ export default function AddressDrawer({ open, state, onClose }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  const doSync = async () => {
+  const save = async () => {
+    const h = host.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+    const p = Number(port) || 8000;
+    if (!h) {
+      setMsg("请填写 Mac 的 Tailscale 地址");
+      return;
+    }
     setBusy(true);
+    setMsg(null);
     try {
-      setSync(await api.syncNow());
+      await api.setHost(h, p);
+      setMsg("已保存，正在重连…");
+      window.setTimeout(onClose, 250);
     } catch (e) {
-      setSync({ ip: "", port: 0, updatedAt: 0, changed: false, pushed: false, error: String(e) });
+      setMsg(String(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const badge = !sync
-    ? { s: "idle", t: "未同步" }
-    : sync.error
-      ? { s: "error", t: "失败" }
-      : sync.pushed
-        ? { s: "ok", t: "已推送" }
-        : { s: "idle", t: "无变化" };
+  const autoDiscover = async () => {
+    setBusy(true);
+    setMsg("正在 Tailscale 网络中查找 Mac…");
+    try {
+      const found = await api.discover();
+      if (found) {
+        setHost(found);
+        setPort("8000");
+        setMsg(`已发现 ${found}`);
+      } else {
+        setMsg("未发现 Mac 服务；Mac 未开机时 Windows 本机会自动接管关屏/开屏");
+      }
+    } catch (e) {
+      setMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <>
       <div className={`scrim${open ? " open" : ""}`} onClick={onClose} />
       <div className={`drawer${open ? " open" : ""}`} aria-hidden={!open}>
-        <h2>地址来源</h2>
+        <h2>Tailscale 连接</h2>
 
         <div className="row">
           <span className="k">当前地址</span>
-          <span className="v">
-            {state ? `${state.host}:${state.port}` : "—"}
-          </span>
+          <span className="v">{state ? `${state.host || "—"}:${state.port}` : "—"}</span>
         </div>
 
         <div className="row">
@@ -64,31 +93,33 @@ export default function AddressDrawer({ open, state, onClose }: Props) {
           <span className="v">{state ? (SRC_LABEL[state.addrSource] ?? state.addrSource) : "—"}</span>
         </div>
 
-        <div className="row">
-          <span className="k">云端记录</span>
-          <span className="v">{sync ? `${sync.ip}:${sync.port}` : "—"}</span>
-        </div>
-
-        <div className="row">
-          <span className="k">同步状态</span>
-          <span className="badge" data-s={badge.s}>
-            {busy ? "同步中" : badge.t}
-          </span>
-        </div>
-
-        {sync?.error && (
-          <div className="row">
-            <span className="k">错误</span>
-            <span className="v" style={{ color: "var(--danger)" }}>
-              {sync.error}
-            </span>
+        <div className="field">
+          <label className="k" htmlFor="ms-host">Mac 主地址（MagicDNS 或 100.x）</label>
+          <div className="inputs">
+            <input
+              id="ms-host"
+              value={host}
+              onChange={(e) => setHost(e.target.value)}
+              placeholder="monitor-switch"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+            />
+            <input
+              className="port"
+              value={port}
+              onChange={(e) => setPort(e.target.value.replace(/\D/g, "").slice(0, 5))}
+              inputMode="numeric"
+              aria-label="端口"
+            />
           </div>
-        )}
+        </div>
+
+        {msg && <div className="drawer-msg">{msg}</div>}
 
         <div className="actions">
-          <button onClick={doSync} disabled={busy}>
-            立即同步
-          </button>
+          <button onClick={autoDiscover} disabled={busy}>自动发现</button>
+          <button onClick={save} disabled={busy}>保存并重连</button>
           <button onClick={onClose}>关闭</button>
         </div>
       </div>

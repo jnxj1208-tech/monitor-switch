@@ -3,7 +3,8 @@ import Combine
 import UIKit
 
 /// 与 Mac 端「切换服务」通信。
-/// 地址策略（设计文档 §flow）：先用落盘缓存，连不上才向云端取一次；取到后同样落盘。
+/// 通信方案：Mac 与 iPhone 加入同一个 Tailscale tailnet，直接访问 Mac 的 MagicDNS 名称
+/// 或 100.x 地址（:8000），流量由 Tailscale 隧道加密，不再依赖 Cloudflare 地址簿。
 /// 轮询只在前台进行，且切换中加密到 1.5s。
 @MainActor
 final class MonitorClient: ObservableObject {
@@ -16,7 +17,13 @@ final class MonitorClient: ObservableObject {
         let hint: String?
     }
 
-    @Published var ip = ""
+    /// 约定：Mac 在 Tailscale 中的设备名设为 monitor-switch，MagicDNS 短名即可直接解析；
+    /// Windows 备用后端设为 monitor-switch-win，Mac 未开机时自动接管关屏/开屏。
+    static let defaultHost = "monitor-switch"
+    static let fallbackHost = "monitor-switch-win"
+    static let defaultPort = 8000
+
+    @Published var host = ""
     @Published var port = 8000
     @Published var current: Source = .mac
     @Published var displayOn = true
@@ -26,15 +33,17 @@ final class MonitorClient: ObservableObject {
     @Published var total = 17
     @Published var online = false
     @Published var latencyMs = 0
-    @Published var addressSource = "缓存"
+    @Published var addressSource = "Tailscale"
     @Published var notice: Notice?
     @Published var booting = true
 
-    private let cloudURL = URL(string: "https://switch.tiaogou.shop/api/address")!
     private let defaults = UserDefaults.standard
     private let session: URLSession
     private var loop: Task<Void, Never>?
     private var lastBusy = false
+    private var preferredHost = ""
+    private var preferredPort = 8000
+    private var lastPrimaryProbe = Date.distantPast
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
@@ -65,57 +74,155 @@ final class MonitorClient: ObservableObject {
     }
 
     private func bootstrap() async {
-        if let saved = defaults.string(forKey: "lastIp"), !saved.isEmpty {
-            ip = saved
+        if let saved = defaults.string(forKey: "lastHost"), !saved.isEmpty {
             let p = defaults.integer(forKey: "lastPort")
-            port = p > 0 ? p : 8000
+            preferredHost = saved
+            preferredPort = p > 0 ? p : Self.defaultPort
+            host = preferredHost
+            port = preferredPort
             addressSource = "缓存"
+        } else {
+            preferredHost = Self.defaultHost
+            preferredPort = Self.defaultPort
+            host = Self.defaultHost
+            port = Self.defaultPort
+            addressSource = "Tailscale"
         }
 
-        if !ip.isEmpty, await fetchStatus() != nil {
+        if await connectAny() {
             booting = false
             return
         }
 
-        if await fetchCloudAddress() {
-            _ = await fetchStatus()
-        } else if ip.isEmpty {
-            notice = Notice(
-                kind: .warn,
-                title: "找不到 Mac 端服务",
-                detail: "缓存地址不可用，云端也没有记录",
-                hint: "确认 Mac 上的切换服务已启动，并已联网上报地址"
-            )
-        }
+        host = preferredHost
+        port = preferredPort
+        addressSource = host == Self.fallbackHost ? "Windows 备用" : "Tailscale"
+        notice = Notice(
+            kind: .warn,
+            title: "找不到控制服务",
+            detail: "请确认 Mac 与 iPhone 已连接 Tailscale；Mac 未开机时请确认 Windows 版 MonitorSwitch 正在运行且已登录 Tailscale",
+            hint: "Mac 约定名 monitor-switch，Windows 备用名 monitor-switch-win"
+        )
         booting = false
+    }
+
+    /// 按「用户指定的 Mac 地址 → 约定 Mac 名 → Windows 备用名」顺序探测。
+    /// Windows 备用地址只在本次会话生效，不覆盖保存的 Mac 主地址。
+    private func connectAny() async -> Bool {
+        var order: [(String, Int)] = []
+        if !preferredHost.isEmpty {
+            order.append((preferredHost, preferredPort))
+        }
+        if !order.contains(where: { $0.0 == Self.defaultHost && $0.1 == Self.defaultPort }) {
+            order.append((Self.defaultHost, Self.defaultPort))
+        }
+        if !order.contains(where: { $0.0 == Self.fallbackHost && $0.1 == Self.defaultPort }) {
+            order.append((Self.fallbackHost, Self.defaultPort))
+        }
+        let savedHost = host, savedPort = port
+        for (h, p) in order {
+            host = h
+            port = p
+            if await fetchStatus() != nil {
+                addressSource = h == Self.fallbackHost ? "Windows 备用" : "Tailscale"
+                notice = nil
+                return true
+            }
+        }
+        host = savedHost
+        port = savedPort
+        return false
+    }
+
+    /// 当前连在 Windows 备用后端时，低频探测 Mac 主地址，Mac 开机后自动切回。
+    private func probePrimary() async -> Bool {
+        guard Date().timeIntervalSince(lastPrimaryProbe) > 8 else { return false }
+        lastPrimaryProbe = Date()
+        var order: [(String, Int)] = []
+        if !preferredHost.isEmpty && preferredHost != Self.fallbackHost {
+            order.append((preferredHost, preferredPort))
+        }
+        if !order.contains(where: { $0.0 == Self.defaultHost && $0.1 == Self.defaultPort }) {
+            order.append((Self.defaultHost, Self.defaultPort))
+        }
+        let savedHost = host, savedPort = port, savedSource = addressSource
+        for (h, p) in order {
+            host = h
+            port = p
+            if await fetchStatus() != nil {
+                addressSource = "Tailscale"
+                notice = nil
+                return true
+            }
+        }
+        host = savedHost
+        port = savedPort
+        addressSource = savedSource
+        return false
     }
 
     // MARK: 地址
 
+    private func persist() {
+        defaults.set(preferredHost, forKey: "lastHost")
+        defaults.set(preferredPort, forKey: "lastPort")
+    }
+
+    /// 保存并探测新地址；支持 `monitor-switch`、`mac.tailxxx.ts.net`、`100.x.x.x`，
+    /// 也可带端口（`host:8000`）或 http:// 前缀。
     @discardableResult
-    private func fetchCloudAddress() async -> Bool {
-        do {
-            let (data, resp) = try await session.data(from: cloudURL)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let nip = obj["ip"] as? String, !nip.isEmpty else {
-                return false
-            }
-            let nport = (obj["port"] as? Int) ?? 8000
-            ip = nip
-            port = nport
-            addressSource = "云端"
-            defaults.set(nip, forKey: "lastIp")
-            defaults.set(nport, forKey: "lastPort")
-            return true
-        } catch {
+    func applyAddress(_ raw: String) -> Bool {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let r = s.range(of: "://") {
+            s = String(s[r.upperBound...])
+        }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !s.isEmpty else {
+            notice = Notice(
+                kind: .warn,
+                title: "地址为空",
+                detail: "请填写 Mac 的 Tailscale 地址",
+                hint: "例如 monitor-switch、mac.tailxxx.ts.net 或 100.x.x.x"
+            )
             return false
         }
+
+        var newHost = s
+        var newPort = Self.defaultPort
+        if s.filter({ $0 == ":" }).count == 1, let colon = s.lastIndex(of: ":") {
+            let portText = String(s[s.index(after: colon)...])
+            if let p = Int(portText), p > 0, p <= 65535 {
+                newHost = String(s[..<colon])
+                newPort = p
+            }
+        }
+        guard !newHost.isEmpty else { return false }
+
+        preferredHost = newHost
+        preferredPort = newPort
+        host = newHost
+        port = newPort
+        addressSource = newHost == Self.fallbackHost ? "Windows 备用" : "Tailscale"
+        persist()
+        notice = nil
+
+        Task {
+            if await fetchStatus() == nil {
+                if await connectAny() { return }
+                notice = Notice(
+                    kind: .warn,
+                    title: "地址已保存但连不上",
+                    detail: "\(newHost):\(newPort) 不可达，Windows 备用地址也不可达",
+                    hint: "确认 Mac 切换服务在运行、两端 Tailscale 在线且允许访问 8000 端口；Mac 未开机时确认 Windows 版 MonitorSwitch 正在运行"
+                )
+            }
+        }
+        return true
     }
 
     private var baseURL: URL? {
-        guard !ip.isEmpty else { return nil }
-        return URL(string: "http://\(ip):\(port)")
+        guard !host.isEmpty else { return nil }
+        return URL(string: "http://\(host):\(port)")
     }
 
     // MARK: 状态
@@ -162,18 +269,31 @@ final class MonitorClient: ObservableObject {
     }
 
     private func poll() async {
-        if await fetchStatus() == nil, !busy {
-            // 缓存地址失效：向云端取一次最新地址（成功才改写）
-            if await fetchCloudAddress() {
-                _ = await fetchStatus()
-            }
+        // 当前是 Windows 备用后端：低频探测 Mac，Mac 恢复后自动切回
+        if host == Self.fallbackHost {
+            if await probePrimary() { return }
+            _ = await fetchStatus()
+            return
         }
+        // 当前地址可达，保持连接
+        if await fetchStatus() != nil { return }
+        // 当前地址失效：尝试 Mac 约定名 / Windows 备用名
+        _ = await connectAny()
     }
 
     // MARK: 动作
 
     func switchTo(_ target: Source) {
         guard !busy, current != target else { return }
+        if host == Self.fallbackHost {
+            notice = Notice(
+                kind: .warn,
+                title: "Windows 备用后端不支持切换输入源",
+                detail: "请使用 Mac 端切换，或在显示器 OSD 中切换输入源",
+                hint: "关闭显示器 / 打开显示器仍可用"
+            )
+            return
+        }
         impact(.light)
         busy = true
         progress = 0
@@ -206,7 +326,7 @@ final class MonitorClient: ObservableObject {
             _ = try await session.data(from: url)
         } catch {
             busy = false
-            notice = Notice(kind: .danger, title: "指令没有发出", detail: "\(ip):\(port) 不可达", hint: "确认两台设备在同一网络")
+            notice = Notice(kind: .danger, title: "指令没有发出", detail: "\(host):\(port) 不可达", hint: "确认两台设备都已连接 Tailscale")
             return
         }
         try? await Task.sleep(nanoseconds: UInt64(after * 1_000_000_000))
@@ -215,10 +335,15 @@ final class MonitorClient: ObservableObject {
 
     func resync() {
         Task {
-            if await fetchCloudAddress() {
-                _ = await fetchStatus()
+            if await connectAny() {
+                notice = nil
             } else {
-                notice = Notice(kind: .warn, title: "云端不可达", detail: "保留当前缓存地址", hint: "检查手机网络后重试")
+                notice = Notice(
+                    kind: .warn,
+                    title: "Tailscale 不可达",
+                    detail: "已尝试 Mac 主地址与 Windows 备用地址（monitor-switch-win）",
+                    hint: "检查两端 Tailscale 是否已连接；Mac 未开机时确认 Windows 版 MonitorSwitch 正在运行"
+                )
             }
         }
     }

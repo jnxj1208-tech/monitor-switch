@@ -10,11 +10,16 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
-const CLOUD_API: &str = "https://switch.tiaogou.shop/api/address";
-const CLOUD_REGISTER: &str = "https://switch.tiaogou.shop/register";
+#[cfg(target_os = "windows")]
+mod win_backend;
+
+/// 约定：把 Mac 在 Tailscale 管理后台的设备名设为 monitor-switch，
+/// 客户端即可用 MagicDNS 短名零配置直连；也可在地址抽屉里手动填写。
+const DEFAULT_TAILSCALE_HOST: &str = "monitor-switch";
 const UDP_PORT: u16 = 8001;
 const DISCOVERY_MAGIC: &str = "MONITOR_SWITCH_DISCOVERY";
 const DEFAULT_PORT: u16 = 8000;
+const DISCOVERY_MIN_INTERVAL: Duration = Duration::from_secs(8);
 
 /* ───────────────────────── 模型 ───────────────────────── */
 
@@ -25,8 +30,6 @@ struct Cfg {
     port: u16,
     current: String,
     addr_source: String,
-    /// Worker 的 Bearer token，只在本地 config.json 里，绝不进仓库
-    token: String,
 }
 
 impl Default for Cfg {
@@ -36,7 +39,6 @@ impl Default for Cfg {
             port: DEFAULT_PORT,
             current: "mac".into(),
             addr_source: "none".into(),
-            token: String::new(),
         }
     }
 }
@@ -44,6 +46,8 @@ impl Default for Cfg {
 struct Shared {
     http: reqwest::Client,
     cfg: Mutex<Cfg>,
+    /// 自动扫描 Tailscale 节点的节流时间，避免离线时每轮轮询都拉起 CLI
+    last_scan: Mutex<Option<Instant>>,
     /// macOS 内置 Python 执行器子进程（sidecar），退出时回收
     #[cfg(target_os = "macos")]
     backend: Mutex<Option<std::process::Child>>,
@@ -84,17 +88,6 @@ struct AppStateDto {
     online: bool,
     current: String,
     status: StatusDto,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct SyncInfoDto {
-    ip: String,
-    port: u16,
-    updated_at: u64,
-    changed: bool,
-    pushed: bool,
-    error: Option<String>,
 }
 
 impl From<AgentStatus> for StatusDto {
@@ -138,19 +131,13 @@ fn save_cfg(app: Option<&AppHandle>, cfg: &Cfg) {
     }
 }
 
-/// 本机在局域网里的地址（用于 macOS 侧推送）
-fn lan_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("223.5.5.5:80").ok()?;
-    sock.local_addr().ok().map(|a| a.ip().to_string())
-}
-
 /* ───────────────────────── 与 Mac 服务通信 ───────────────────────── */
 
-async fn get_status(
+async fn get_status_timeout(
     http: &reqwest::Client,
     host: &str,
     port: u16,
+    timeout_ms: u64,
 ) -> Result<(AgentStatus, u64), String> {
     if host.is_empty() {
         return Err("还没有可用地址".into());
@@ -159,7 +146,7 @@ async fn get_status(
     let t0 = Instant::now();
     let resp = http
         .get(&url)
-        .timeout(Duration::from_millis(1500))
+        .timeout(Duration::from_millis(timeout_ms))
         .send()
         .await
         .map_err(|e| format!("连接失败：{e}"))?;
@@ -174,53 +161,139 @@ async fn get_status(
     Ok((st, latency))
 }
 
-async fn cloud_address(http: &reqwest::Client) -> Result<(String, u16, u64), String> {
-    let resp = http
-        .get(CLOUD_API)
-        .timeout(Duration::from_millis(5000))
-        .send()
-        .await
-        .map_err(|e| format!("云端不可达：{e}"))?;
-    let v = resp
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("云端响应异常：{e}"))?;
-    let ip = v
-        .get("ip")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if ip.is_empty() {
-        return Err("云端还没有记录".into());
-    }
-    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(8000) as u16;
-    let updated = v.get("updated_at").and_then(|x| x.as_u64()).unwrap_or(0);
-    Ok((ip, port, updated))
+async fn get_status(
+    http: &reqwest::Client,
+    host: &str,
+    port: u16,
+) -> Result<(AgentStatus, u64), String> {
+    get_status_timeout(http, host, port, 1500).await
 }
 
-async fn push_address(
+/* ───────────────────────── Tailscale 地址解析 ───────────────────────── */
+
+fn tailscale_binary() -> String {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            r"C:\Program Files\Tailscale\tailscale.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+            "tailscale",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "tailscale",
+        ]
+    } else {
+        &["tailscale"]
+    };
+    for c in candidates {
+        if *c == "tailscale" || PathBuf::from(c).exists() {
+            return (*c).to_string();
+        }
+    }
+    "tailscale".to_string()
+}
+
+fn collect_peer_candidate(scored: &mut Vec<(u8, String)>, obj: &serde_json::Value) {
+    if obj.get("Online").and_then(|x| x.as_bool()) == Some(false) {
+        return;
+    }
+    let dns = obj
+        .get("DNSName")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_string();
+    let name = obj
+        .get("HostName")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let os = obj.get("OS").and_then(|x| x.as_str()).unwrap_or("");
+    let ips: Vec<String> = obj
+        .get("TailscaleIPs")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .filter(|s| !s.contains(':'))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let lower = if dns.is_empty() {
+        name.to_lowercase()
+    } else {
+        dns.to_lowercase()
+    };
+    let rank: u8 = if lower.contains("monitor") || lower.contains("switch") {
+        0
+    } else if lower.contains("mac") || os.eq_ignore_ascii_case("macos") {
+        1
+    } else {
+        2
+    };
+    // MagicDNS 名称与 100.x IP 都试：没开 MagicDNS 时后者仍可用
+    if !dns.is_empty() {
+        scored.push((rank, dns));
+    }
+    if let Some(ip) = ips.first() {
+        scored.push((rank, ip.clone()));
+    }
+}
+
+/// 读取 `tailscale status --json`，按「名字像 Mac 的节点优先」列出候选地址；
+/// 第一个候选是约定的 MagicDNS 短名 monitor-switch。
+fn tailscale_hosts() -> Vec<String> {
+    let mut out = vec![DEFAULT_TAILSCALE_HOST.to_string()];
+    let output = match Command::new(tailscale_binary())
+        .args(["status", "--json"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return out,
+    };
+    let v: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    if v.get("BackendState").and_then(|x| x.as_str()) != Some("Running") {
+        return out;
+    }
+    let mut scored: Vec<(u8, String)> = Vec::new();
+    for key in ["Peer", "Peers"] {
+        if let Some(map) = v.get(key).and_then(|x| x.as_object()) {
+            for peer in map.values() {
+                collect_peer_candidate(&mut scored, peer);
+            }
+        }
+    }
+    scored.sort_by_key(|(rank, _)| *rank);
+    for (_, host) in scored {
+        if !host.is_empty() && !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    // 控制探测上限，避免节点很多时离线等待过久
+    out.truncate(9);
+    out
+}
+
+/// 在 Tailscale tailnet 里找到真正提供 /status 的那台 Mac。
+async fn discover_tailscale(
     http: &reqwest::Client,
-    ip: &str,
-    port: u16,
-    token: &str,
-) -> Result<(), String> {
-    if token.is_empty() {
-        return Err("本地没有配置推送 token".into());
-    }
-    let body = serde_json::json!({ "ip": ip, "port": port });
-    let resp = http
-        .post(CLOUD_REGISTER)
-        .bearer_auth(token)
-        .json(&body)
-        .timeout(Duration::from_millis(5000))
-        .send()
+) -> Option<(String, u16, u64, AgentStatus)> {
+    let hosts = tauri::async_runtime::spawn_blocking(tailscale_hosts)
         .await
-        .map_err(|e| format!("推送失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("推送被拒：HTTP {}", resp.status().as_u16()));
+        .ok()?;
+    for host in hosts {
+        if let Ok((st, lat)) = get_status_timeout(http, &host, DEFAULT_PORT, 900).await {
+            return Some((host, DEFAULT_PORT, lat, st));
+        }
     }
-    Ok(())
+    None
 }
 
 fn source_of(st: &AgentStatus) -> Option<String> {
@@ -309,11 +382,10 @@ fn kill_backend(shared: &Shared) {
     }
 }
 
-/// 地址解析：macOS 本地回环 → 缓存 → 云端兜底
+/// 地址解析：macOS 本地回环 → 缓存 → Tailscale 自动发现
 async fn resolve(
     shared: &Shared,
     app: Option<&AppHandle>,
-    force_cloud: bool,
 ) -> (String, u16, String, bool, u64, Option<AgentStatus>) {
     let mut cfg = shared.cfg.lock().unwrap().clone();
 
@@ -328,33 +400,55 @@ async fn resolve(
         }
     }
 
-    if !force_cloud && !cfg.host.is_empty() {
+    if !cfg.host.is_empty() {
         if let Ok((st, lat)) = get_status(&shared.http, &cfg.host.clone(), cfg.port).await {
             return (cfg.host, cfg.port, cfg.addr_source, true, lat, Some(st));
         }
-    }
-
-    match cloud_address(&shared.http).await {
-        Ok((ip, port, _)) => {
-            cfg.host = ip.clone();
-            cfg.port = port;
-            cfg.addr_source = "cloud".into();
-            save_cfg(app, &cfg);
-            match get_status(&shared.http, &ip, port).await {
-                Ok((st, lat)) => (ip, port, "cloud".into(), true, lat, Some(st)),
-                Err(_) => (ip, port, "cloud".into(), false, 0, None),
+        // Windows：缓存的 Mac 地址不可达时，先快速尝试本机内置后端（Mac 未开机场景）
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok((st, lat)) = get_status(&shared.http, "127.0.0.1", DEFAULT_PORT).await {
+                return ("127.0.0.1".into(), DEFAULT_PORT, "local-win".into(), true, lat, Some(st));
             }
         }
-        Err(_) => {
-            let host = cfg.host.clone();
-            let src = cfg.addr_source.clone();
-            (host, cfg.port, src, false, 0, None)
+    }
+
+    // 缓存不可用或从未解析过：在 Tailscale tailnet 里自动找 Mac（最多 8 秒一次）
+    let should_scan = {
+        let mut last = shared.last_scan.lock().unwrap();
+        match *last {
+            Some(t) if t.elapsed() < DISCOVERY_MIN_INTERVAL => false,
+            _ => {
+                *last = Some(Instant::now());
+                true
+            }
+        }
+    };
+    if should_scan {
+        if let Some((host, port, lat, st)) = discover_tailscale(&shared.http).await {
+            cfg.host = host.clone();
+            cfg.port = port;
+            cfg.addr_source = "tailscale".into();
+            save_cfg(app, &cfg);
+            return (host, port, "tailscale".into(), true, lat, Some(st));
         }
     }
+
+    // Windows 本机后端兜底：不覆盖缓存的 Mac 地址，Mac 恢复后自动切回
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok((st, lat)) = get_status(&shared.http, "127.0.0.1", DEFAULT_PORT).await {
+            return ("127.0.0.1".into(), DEFAULT_PORT, "local-win".into(), true, lat, Some(st));
+        }
+    }
+
+    let host = cfg.host.clone();
+    let src = cfg.addr_source.clone();
+    (host, cfg.port, src, false, 0, None)
 }
 
 async fn snapshot(app: &AppHandle, shared: &Shared) -> Result<AppStateDto, String> {
-    let (host, port, addr_source, online, latency, st) = resolve(shared, Some(app), false).await;
+    let (host, port, addr_source, online, latency, st) = resolve(shared, Some(app)).await;
     let mut cfg = shared.cfg.lock().unwrap().clone();
 
     let current = match &st {
@@ -398,7 +492,7 @@ async fn switch_source(
     if action != "mac" && action != "win" {
         return Err("action 须为 mac 或 win".into());
     }
-    let (host, port, _, online, _, _) = resolve(&shared, Some(&app), false).await;
+    let (host, port, _, online, _, _) = resolve(&shared, Some(&app)).await;
     if !online {
         return Err(format!("{host}:{port} 不可达"));
     }
@@ -422,7 +516,7 @@ async fn switch_source(
 
 #[tauri::command]
 async fn power(app: AppHandle, shared: State<'_, Shared>, on: bool) -> Result<(), String> {
-    let (host, port, _, online, _, _) = resolve(&shared, Some(&app), false).await;
+    let (host, port, _, online, _, _) = resolve(&shared, Some(&app)).await;
     if !online {
         return Err(format!("{host}:{port} 不可达"));
     }
@@ -437,59 +531,6 @@ async fn power(app: AppHandle, shared: State<'_, Shared>, on: bool) -> Result<()
             .await;
     });
     Ok(())
-}
-
-#[tauri::command]
-async fn sync_now(app: AppHandle, shared: State<'_, Shared>) -> Result<SyncInfoDto, String> {
-    let http = shared.http.clone();
-
-    let (ip, port, updated_at) = match cloud_address(&http).await {
-        Ok(v) => v,
-        Err(e) => {
-            return Ok(SyncInfoDto {
-                ip: String::new(),
-                port: 0,
-                updated_at: 0,
-                changed: false,
-                pushed: false,
-                error: Some(e),
-            })
-        }
-    };
-
-    let mut cfg = shared.cfg.lock().unwrap().clone();
-    let changed = cfg.host != ip || cfg.port != port;
-    let mut pushed = false;
-    let mut error = None;
-
-    // macOS 侧：本机 IP 与云端不同才推送（启动后只推一次变更）
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(local) = lan_ip() {
-            if local != ip {
-                match push_address(&http, &local, DEFAULT_PORT, &cfg.token).await {
-                    Ok(_) => pushed = true,
-                    Err(e) => error = Some(e),
-                }
-            }
-        }
-    }
-
-    if changed {
-        cfg.host = ip.clone();
-        cfg.port = port;
-        cfg.addr_source = "cloud".into();
-        save_cfg(Some(&app), &cfg);
-    }
-
-    Ok(SyncInfoDto {
-        ip,
-        port,
-        updated_at,
-        changed,
-        pushed,
-        error,
-    })
 }
 
 fn sniff(timeout_ms: u64) -> Option<String> {
@@ -526,7 +567,20 @@ fn sniff(timeout_ms: u64) -> Option<String> {
 
 #[tauri::command]
 async fn discover(app: AppHandle, shared: State<'_, Shared>) -> Result<Option<String>, String> {
-    let ip = tauri::async_runtime::spawn_blocking(|| sniff(2500))
+    // 1) Tailscale：按节点列表 + 约定 MagicDNS 名逐个探测 /status
+    if let Some((host, port, _, _)) = discover_tailscale(&shared.http).await {
+        let mut cfg = shared.cfg.lock().unwrap();
+        cfg.host = host.clone();
+        cfg.port = port;
+        cfg.addr_source = "tailscale".into();
+        let cloned = cfg.clone();
+        drop(cfg);
+        save_cfg(Some(&app), &cloned);
+        return Ok(Some(host));
+    }
+
+    // 2) 同一局域网时的旧 UDP 广播兜底
+    let ip = tauri::async_runtime::spawn_blocking(|| sniff(2000))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -535,7 +589,7 @@ async fn discover(app: AppHandle, shared: State<'_, Shared>) -> Result<Option<St
             let mut cfg = shared.cfg.lock().unwrap();
             cfg.host = found.clone();
             cfg.port = DEFAULT_PORT;
-            cfg.addr_source = "manual".into();
+            cfg.addr_source = "lan".into();
             let cloned = cfg.clone();
             drop(cfg);
             save_cfg(Some(&app), &cloned);
@@ -552,6 +606,10 @@ async fn set_host(
     host: String,
     port: u16,
 ) -> Result<(), String> {
+    let host = host.trim().trim_end_matches('/').to_string();
+    if host.is_empty() {
+        return Err("地址不能为空".into());
+    }
     let mut cfg = shared.cfg.lock().unwrap();
     cfg.host = host;
     cfg.port = if port == 0 { DEFAULT_PORT } else { port };
@@ -579,14 +637,16 @@ fn quit_app(app: AppHandle, shared: State<'_, Shared>) {
 /* ───────────────────────── 托盘与启动 ───────────────────────── */
 
 fn trigger(app: &AppHandle, path: &str) {
-    let shared = app.state::<Shared>();
-    let cfg = shared.cfg.lock().unwrap().clone();
-    if cfg.host.is_empty() {
-        return;
-    }
-    let http = shared.http.clone();
-    let url = format!("http://{}:{}{}", cfg.host, cfg.port, path);
+    let app = app.clone();
+    let path = path.to_string();
     tauri::async_runtime::spawn(async move {
+        let shared = app.state::<Shared>();
+        let (host, port, _, online, _, _) = resolve(&shared, Some(&app)).await;
+        if !online {
+            return;
+        }
+        let http = shared.http.clone();
+        let url = format!("http://{}:{}{}", host, port, path);
         let _ = http
             .get(url)
             .timeout(Duration::from_secs(180))
@@ -696,13 +756,19 @@ pub fn run() {
         .manage(Shared {
             http,
             cfg: Mutex::new(Cfg::default()),
+            last_scan: Mutex::new(None),
             #[cfg(target_os = "macos")]
             backend: Mutex::new(None),
         })
         .setup(|app| {
             let handle = app.handle().clone();
             let shared = app.state::<Shared>();
-            *shared.cfg.lock().unwrap() = load_cfg(&handle);
+            let mut cfg = load_cfg(&handle);
+            // 旧版 Cloudflare 地址簿留下的 addrSource=cloud 统一视为普通缓存
+            if cfg.addr_source == "cloud" {
+                cfg.addr_source = if cfg.host.is_empty() { "none".into() } else { "cache".into() };
+            }
+            *shared.cfg.lock().unwrap() = cfg;
 
             {
                 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -719,6 +785,8 @@ pub fn run() {
                 spawn_backend(&handle, &shared);
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
+            #[cfg(target_os = "windows")]
+            win_backend::start(&handle);
 
             build_tray(&handle)?;
             show_window(&handle);
@@ -735,7 +803,6 @@ pub fn run() {
             refresh,
             switch_source,
             power,
-            sync_now,
             discover,
             set_host,
             hide_window,

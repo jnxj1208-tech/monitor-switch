@@ -2,8 +2,6 @@ __pycache__/
 *.pyc
 *.log
 .DS_Store
-worker/.wrangler/
-.wrangler/
 
 # 桌面端（Tauri）
 apps/desktop/node_modules/

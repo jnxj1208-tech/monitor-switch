@@ -2,10 +2,10 @@
 
 原生 SwiftUI 小 App，功能和网页版一致：
 
-- 启动后向 Worker 地址簿 `https://switch.tiaogou.shop/api/address` 取 Mac 当前局域网 IP（每 30 秒刷新，IP 变化自动跟随；并缓存上次地址备用）
-- 直连 Mac 的 HTTP 接口：`/status` 每 2 秒轮询；按钮调用 `/switch?action=mac|win`、`/power?state=off|on`
+- 通信走 **Tailscale**：iPhone 与 Mac / Windows 登录同一个 tailnet，默认优先直连 Mac 的 MagicDNS 短名 `monitor-switch:8000`；Mac 不可达时自动尝试 Windows 备用名 `monitor-switch-win:8000`（不覆盖保存的 Mac 主地址），Mac 恢复后自动切回。地址失效时可在地址面板改成 `mac.<tailnet>.ts.net` 或 `100.x` 地址并保存
+- 直连控制端 HTTP 接口：`/status` 每 2.5 秒轮询（切换中 1.5 秒）；按钮调用 `/switch?action=mac|win`、`/power?state=off|on`。Windows 备用后端只负责关屏/开屏（系统级显示器电源），不提供输入源切换（Windows 只能单向切到 Mac 无法切回），界面会提示改用 Mac 端或显示器 OSD
 - 4 个按钮：切到 Mac / 切到 Windows / 关闭显示器 / 打开显示器；顶部显示「当前输入源」「屏幕开/关」
-- Info.plist 已配置 `NSAllowsArbitraryLoads`（允许访问局域网 HTTP）和 `NSLocalNetworkUsageDescription`（首次会弹本地网络权限）
+- Info.plist 已配置 `NSAllowsArbitraryLoads`（允许访问 tailnet 内的 HTTP）和 `NSLocalNetworkUsageDescription`（首次会弹本地网络权限）
 
 ## 构建
 
@@ -37,7 +37,7 @@ cd ios
 2. 电脑（Mac/Windows）安装 AltServer（AltStore Classic）或 SideStore 首次配置
 3. 首次数据线连 iPhone，用 AltStore/SideStore 安装 `MonitorSwitch-unsigned.ipa`（用免费 Apple ID 签名）
 4. 之后 AltStore 在电脑开着且同一 Wi-Fi 时自动每 7 天续签；SideStore 在手机本地自续
-5. 首次打开 App 若提示「允许访问本地网络」，点允许；「刷新」按钮可手动重新取地址
+5. 首次打开 App 若提示「允许访问本地网络」，点允许；确保 iPhone 已连接 Tailscale，地址面板可修改 Mac 的 MagicDNS / 100.x 地址；Mac 未开机时需 Windows 版 MonitorSwitch 正在运行、已登录 Tailscale，且设备名为 `monitor-switch-win`
 
 限制：免费账号同时最多 3 个自签 App，证书 7 天过期（续签后数据不丢）。
 
@@ -50,7 +50,7 @@ ios/
 ├── MonitorSwitch/
 │   ├── MonitorSwitchApp.swift     # @main 入口
 │   ├── ContentView.swift          # 深色 UI + 四个按钮 + 状态
-│   ├── MonitorClient.swift        # Worker 取地址 + 轮询 + 触发动作
+│   ├── MonitorClient.swift        # Tailscale 地址解析 + 轮询 + 触发动作
 │   ├── Info.plist                 # ATS / 本地网络权限
 │   └── Assets.xcassets/AppIcon    # 1024 图标
 └── .github/workflows/ios.yml      # 云端构建（位于仓库根 .github）

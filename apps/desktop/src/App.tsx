@@ -27,7 +27,7 @@ export default function App() {
 
   const busy = state?.status.busy ?? false;
 
-  /* 启动：解析地址（缓存 → 云端兜底）并取一次状态 */
+  /* 启动：解析地址（缓存 → Tailscale 自动发现）并取一次状态 */
   useEffect(() => {
     alive.current = true;
     (async () => {
@@ -38,9 +38,9 @@ export default function App() {
         if (!s.online) {
           setNote({
             kind: "warn",
-            title: "找不到 Mac 端服务",
-            detail: `已尝试 ${s.host || "缓存地址"} 与云端记录`,
-            action: "确认 Mac 上的切换服务在运行、两台机器在同一网络",
+            title: "找不到控制服务",
+            detail: `已尝试 Mac（Tailscale）与 Windows 本机后端（${s.host || "monitor-switch"}）`,
+            action: "确认 Mac 切换服务在运行，或本机 8000 端口未被占用",
           });
         }
       } catch (e) {
@@ -78,6 +78,15 @@ export default function App() {
   const pick = useCallback(
     async (target: Source) => {
       if (!state || state.status.busy || state.current === target) return;
+      if (state.addrSource === "local-win") {
+        setNote({
+          kind: "warn",
+          title: "Windows 备用后端不支持切换输入源",
+          detail: "请使用 Mac 端切换，或在显示器 OSD 中切换输入源",
+          action: "关闭显示器 / 打开显示器仍可用",
+        });
+        return;
+      }
       setNote(null);
       // 乐观进入忙态，让计量器立刻出现（真实进度由轮询对齐）
       setState({
@@ -164,9 +173,9 @@ export default function App() {
         {booting ? (
           <>
             <h1 className="source-name" style={{ opacity: 0.55 }}>
-              正在查找 Mac…
+              正在查找控制服务…
             </h1>
-            <p className="source-meta">读取缓存地址 · 必要时向云端取最新</p>
+            <p className="source-meta">Mac 优先 · Windows 备用 · 通过 Tailscale 直连</p>
           </>
         ) : (
           <>

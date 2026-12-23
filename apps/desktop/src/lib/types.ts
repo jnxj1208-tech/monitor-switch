@@ -1,5 +1,5 @@
 export type Source = "mac" | "win";
-export type AddrSource = "local" | "cache" | "cloud" | "manual" | "none";
+export type AddrSource = "local" | "local-win" | "cache" | "tailscale" | "lan" | "manual" | "none";
 
 export interface AgentStatus {
   busy: boolean;
@@ -19,15 +19,6 @@ export interface AppState {
   online: boolean;
   current: Source;
   status: AgentStatus;
-}
-
-export interface SyncInfo {
-  ip: string;
-  port: number;
-  updatedAt: number;
-  changed: boolean;
-  pushed: boolean;
-  error: string | null;
 }
 
 export interface Peer {

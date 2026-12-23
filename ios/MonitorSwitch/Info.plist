@@ -38,7 +38,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>需要访问局域网内的 Mac，用来切换显示器输入源和开关显示器。</string>
+	<string>需要访问 Tailscale 网络中的 Mac，用来切换显示器输入源和开关显示器。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>

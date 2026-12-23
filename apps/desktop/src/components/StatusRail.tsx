@@ -9,8 +9,10 @@ interface Props {
 
 const SRC_LABEL: Record<string, string> = {
   local: "本机",
+  "local-win": "Windows 本机",
   cache: "缓存",
-  cloud: "云端",
+  tailscale: "Tailscale",
+  lan: "局域网",
   manual: "手动",
   none: "未解析",
 };

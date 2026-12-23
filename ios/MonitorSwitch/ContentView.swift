@@ -39,7 +39,7 @@ struct ContentView: View {
                 }
 
                 StatusRail(
-                    address: client.ip.isEmpty ? "—" : "\(client.ip):\(client.port)",
+                    address: client.host.isEmpty ? "—" : "\(client.host):\(client.port)",
                     latencyText: client.online ? "\(client.latencyMs) ms" : "离线",
                     online: client.online,
                     sourceLabel: client.addressSource
@@ -61,7 +61,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showAddress) {
             AddressSheet(client: client)
-                .presentationDetents([.height(340)])
+                .presentationDetents([.height(420)])
                 .presentationDragIndicator(.visible)
         }
     }
@@ -100,7 +100,7 @@ struct ContentView: View {
 
     private var title: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(client.booting ? "正在查找 Mac…" : (client.current == .mac ? "MacBook Pro" : "DESKTOP-EFGUGLL"))
+            Text(client.booting ? "正在查找控制服务…" : (client.current == .mac ? "MacBook Pro" : "DESKTOP-EFGUGLL"))
                 .font(DS.F.display(30))
                 .tracking(-0.66)
                 .foregroundStyle(client.booting ? DS.C.txt2 : DS.C.txt1)
@@ -108,7 +108,7 @@ struct ContentView: View {
                 .minimumScaleFactor(0.7)
 
             Text(client.booting
-                 ? "缓存地址优先 · 连不上再取云端"
+                 ? "Mac 优先 · Windows 备用 · 经 Tailscale 直连"
                  : "\(client.current.port) · 1920×1080 · \(client.online ? "已连接" : "不可达")")
                 .font(DS.F.caption)
                 .foregroundStyle(DS.C.txt3)
@@ -153,17 +153,41 @@ struct ContentView: View {
 struct AddressSheet: View {
     @ObservedObject var client: MonitorClient
     @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
 
     var body: some View {
         ZStack {
             DS.C.bg1.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 16) {
-                Text("地址")
+            VStack(alignment: .leading, spacing: 12) {
+                Text("TAILSCALE 连接")
                     .font(DS.F.micro)
                     .tracking(1.0)
                     .foregroundStyle(DS.C.txt3)
 
-                row("当前地址", client.ip.isEmpty ? "—" : "\(client.ip):\(client.port)")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Mac 主地址（MagicDNS 或 100.x）")
+                        .font(DS.F.caption)
+                        .foregroundStyle(DS.C.txt2)
+                    TextField("monitor-switch", text: $draft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(DS.F.mono())
+                        .foregroundStyle(DS.C.txt1)
+                        .padding(.horizontal, 12)
+                        .frame(height: 40)
+                        .background(DS.C.bg2)
+                        .clipShape(RoundedRectangle(cornerRadius: DS.R.control))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DS.R.control)
+                                .strokeBorder(DS.C.line1, lineWidth: 1)
+                        )
+                    Text("Mac 未开机时自动尝试 Windows 备用名 monitor-switch-win")
+                        .font(DS.F.caption)
+                        .foregroundStyle(DS.C.txt3)
+                }
+
+                row("当前地址", client.host.isEmpty ? "—" : "\(client.host):\(client.port)")
                 row("来源", client.addressSource)
                 row("延迟", client.online ? "\(client.latencyMs) ms" : "离线")
                 row("轮询", client.busy ? "1.5 秒（切换中）" : "2.5 秒")
@@ -172,9 +196,21 @@ struct AddressSheet: View {
 
                 HStack(spacing: 8) {
                     Button {
+                        if client.applyAddress(draft) { dismiss() }
+                    } label: {
+                        Text("保存并重连")
+                            .font(DS.F.label)
+                            .foregroundStyle(DS.C.txt1)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(DS.C.bg2)
+                            .clipShape(RoundedRectangle(cornerRadius: DS.R.control))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
                         client.resync()
                     } label: {
-                        Text("立即同步")
+                        Text("重新探测")
                             .font(DS.F.label)
                             .foregroundStyle(DS.C.txt1)
                             .frame(maxWidth: .infinity, minHeight: 44)
@@ -197,6 +233,11 @@ struct AddressSheet: View {
                 }
             }
             .padding(DS.S.xl)
+        }
+        .onAppear {
+            draft = client.port == MonitorClient.defaultPort
+                ? client.host
+                : "\(client.host):\(client.port)"
         }
     }
 

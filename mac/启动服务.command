@@ -9,8 +9,15 @@ python3 server.py &
 SRV=$!
 sleep 2
 IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)
-URL="http://${IP:-127.0.0.1}:8000/"
-echo "网页地址：$URL"
+TS_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+if [ -x "$TS_BIN" ]; then
+  TS_IP=$("$TS_BIN" ip -4 2>/dev/null | head -n1)
+else
+  TS_IP=$(tailscale ip -4 2>/dev/null | head -n1)
+fi
+URL="http://${TS_IP:-${IP:-127.0.0.1}}:8000/"
+echo "本机网页地址：$URL"
+[ -n "$TS_IP" ] && echo "Tailscale 地址：http://${TS_IP}:8000/"
 open "$URL"
 echo "服务运行中（关闭本窗口或按 Ctrl+C 停止）"
 wait $SRV

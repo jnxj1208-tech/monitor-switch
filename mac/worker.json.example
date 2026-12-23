@@ -1,5 +1,0 @@
-{
-  "url": "https://monitor-switch.<你的workers子域>.workers.dev",
-  "token": "换成和你 Worker 环境变量 TOKEN 一样的密钥",
-  "interval": 30
-}

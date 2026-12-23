@@ -356,7 +356,7 @@ kbd {
 .drawer {
   position: absolute;
   left: 0; right: 0; bottom: 0;
-  height: 320px;
+  height: 372px;
   padding: 20px 24px 24px;
   border-radius: 20px 20px 20px 20px;
   background: rgba(13, 15, 20, .92);
@@ -384,6 +384,25 @@ kbd {
 }
 .drawer .badge[data-s="pending"] { color: var(--warn); }
 .drawer .badge[data-s="error"] { color: var(--danger); }
+.drawer .field { display: flex; flex-direction: column; gap: 6px; }
+.drawer .field label { display: block; }
+.drawer .inputs { display: flex; gap: 8px; }
+.drawer .inputs input {
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-1);
+  background: rgba(255, 255, 255, .04);
+  color: var(--txt-1);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+.drawer .inputs input:focus { border-color: var(--txt-3); }
+.drawer .inputs input:first-child { flex: 1; }
+.drawer .inputs input.port { width: 64px; text-align: center; }
+.drawer .drawer-msg { font-size: 11px; line-height: 16px; color: var(--txt-3); }
 .drawer .actions { margin-top: auto; display: flex; gap: 8px; }
 .drawer .actions button {
   flex: 1; height: 40px; border-radius: 12px;

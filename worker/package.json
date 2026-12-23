@@ -1,8 +1,0 @@
-{
-  "name": "monitor-switch-address",
-  "private": true,
-  "version": "1.0.0",
-  "scripts": {
-    "deploy": "wrangler deploy"
-  }
-}

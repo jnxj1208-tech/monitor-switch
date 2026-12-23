@@ -2,6 +2,17 @@
 
 全部为 HKC S2716Q + MacBook Pro (HDMI1) + Windows (DP) 的实测结论。换显示器需重新验证。
 
+## 0. Tailscale 连接排查
+
+1. 三端 Tailscale 均已登录同一 tailnet 且显示在线（`tailscale status`）。
+2. Mac 的 Tailscale 设备名建议为 `monitor-switch`，Windows 设备名建议为 `monitor-switch-win`；也可用管理后台看到的 MagicDNS 全名 `xxx.<tailnet>.ts.net` 或 `100.x` 地址，在客户端地址抽屉手动填写。
+3. 在 Windows 上验证：`curl http://monitor-switch:8000/status`；不通再看 `tailscale ping monitor-switch`。Mac 未开机时验证 Windows 备用后端：`curl http://127.0.0.1:8000/status`（应返回 `"backend":"windows"`）以及 `curl http://monitor-switch-win:8000/status`（需 Windows 设备名已设置且防火墙放行 8000）。
+4. Mac 服务日志启动时应打印 `Tailscale：http://…:8000/`；若显示未检测到 Tailscale，确认 Mac 已打开 Tailscale 并登录（macOS 安装包 CLI 在 `/Applications/Tailscale.app/Contents/MacOS/Tailscale`，不在 PATH，server.py 已尝试该路径）。
+5. Tailscale ACL 若收紧过，需允许 Windows/iPhone 访问 Mac 与 Windows 的 `tcp:8000`。
+6. iOS 无法运行 `tailscale` CLI 自动发现，优先靠约定名 `monitor-switch`，Mac 离线时兜底尝试 `monitor-switch-win`；也可手动填地址。确认 iPhone 上 Tailscale VPN 已开启。
+7. Windows 自动发现依赖本机 `C:\Program Files\Tailscale\tailscale.exe`（或 PATH 中的 `tailscale`）；找不到时请手动填地址。
+8. Windows 后端启动监听 `0.0.0.0:8000`，首次可能弹 Windows 防火墙，请允许（尤其 Tailscale 网络）。若 8000 被占用，后端不会阻塞 App，错误日志在 `%APPDATA%\MonitorSwitch\backend.log`；用 `Get-NetTCPConnection -LocalPort 8000 -State Listen` 查占用进程。
+
 ## 1. DDC 输入码：标准值在这台显示器上不适用
 
 - VCP `0x60` 回读报告 `max=3`，但实际有效输入码：**`1` = HDMI1（Mac）、`4` = DP（Windows）**。
@@ -25,9 +36,15 @@
 - 服务最初每 5 秒回读一次输入源，与切换写入并发时**偶发切换失败**。
 - 修复：`periodic_refresh` 检查 `state.busy`，busy 时跳过本轮读。自己改代码时别把这个保护删了。
 
-## 4. Windows 侧 DDC 写入是死路
+## 4. Windows 侧 DDC 输入源切换基本是死路；关屏不要写 0xD6
 
-现象：`monitor-input.exe`（v1.2.10）能枚举、能读亮度，但写 `0x60` 后回读报 `os error -1071241847`，输入源不变。重置显卡驱动、改分辨率、连发、断电重启显示器都救不回来。**别再从 Windows 侧试了，控制通道就是 Mac 的 HDMI。**
+现象：`monitor-input.exe`（v1.2.10）能枚举、能读亮度，但写 `0x60` 后回读报 `os error -1071241847`，输入源不变。重置显卡驱动、改分辨率、连发、断电重启显示器都救不回来。后续用 dxva2 `SetVCPFeature(0x60, 1)` 复测：返回成功且**显示器确实从 DP 切到了 HDMI1（Mac）**；但 Windows 仍把该显示器枚举为在线、分辨率保持 2560×1440（显示器是单向切走，Windows 无感知），随后所有 VCP 回读持续报 `-1071241847`，再写 `SetVCPFeature(0x60, 4)` 也返回成功但**无法切回 DP**，必须由 Mac 端（17 码序列）或显示器 OSD 切回。**结论：Windows 侧输入源切换只能单向 Windows→Mac，不能作为控制通道**；Windows 备用后端的 `/switch` 不触碰 DDC，直接返回「不支持」错误，关屏/开屏仍走 `SC_MONITORPOWER`。
+
+**Windows 关屏实测注意**：用 dxva2 `SetVCPFeature(0xD6=4)` 能把 HKC S2716Q 关掉，但显示器随后从 Windows 的 PnP / dxva2 枚举中消失，分辨率掉到 1024×768，且 Windows 侧（包括 `SC_MONITORPOWER -1`、改分辨率、模拟输入、AMD ADL AUX）都无法再唤醒，只能按显示器实体电源键。因此 Windows 后端的 `/power` 改用系统级 `SC_MONITORPOWER`，不再写 `0xD6`。
+
+**系统级 `SC_MONITORPOWER` 实测（Windows 后端现用方案）**：发送 `SC_MONITORPOWER=2` 后显示器正常关屏，PnP 仍为 `Generic Monitor (S2716Q) OK`、分辨率保持 2560×1440；此时 `0xD6` 回读失败但 `0x60`/`0x10` 仍可读。发送 `SC_MONITORPOWER=-1` 后屏幕唤醒，DDC 恢复正常。
+
+**Windows 写 `0x60` 的补充实测**：`SetVCPFeature(0x60, 4)`（当前输入值）返回成功，写入后立即回读会短暂失败，等待约 2–3 秒后可读回 `4`。`SetVCPFeature(0x60, 1)` 确实把显示器切到了 Mac 的 HDMI1（Mac 画面出现），但 Windows 侧显示器枚举与 2560×1440 分辨率保持不变，DDC 所有 VCP 回读持续报 `-1071241847`，且 `SetVCPFeature(0x60, 4)` 虽返回成功也不能切回 DP——只能靠 Mac 端或 OSD 切回。因此 Windows 后端完全移除了 dxva2，只保留 `SC_MONITORPOWER` 电源控制；主通道仍是 Mac 的 HDMI。
 
 ## 5. 切换后画面偏暗 → 查对比度，不是亮度
 

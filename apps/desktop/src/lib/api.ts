@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppState, Source, SyncInfo } from "./types";
+import type { AppState, Source } from "./types";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -10,9 +10,9 @@ let mockCurrent: Source = "mac";
 let mockTimer: number | undefined;
 
 const mockState = (): AppState => ({
-  host: "192.168.0.199",
+  host: "monitor-switch",
   port: 8000,
-  addrSource: "cache",
+  addrSource: "tailscale",
   latencyMs: 18,
   online: true,
   current: mockCurrent,
@@ -66,15 +66,8 @@ export const api = {
     return invoke<void>("power", { on });
   },
 
-  async syncNow(): Promise<SyncInfo> {
-    if (!isTauri) {
-      return { ip: "192.168.0.199", port: 8000, updatedAt: Date.now(), changed: false, pushed: false, error: null };
-    }
-    return invoke<SyncInfo>("sync_now");
-  },
-
   async discover(): Promise<string | null> {
-    if (!isTauri) return "192.168.0.199";
+    if (!isTauri) return "monitor-switch";
     return invoke<string | null>("discover");
   },
 
