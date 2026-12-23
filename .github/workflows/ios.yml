@@ -9,7 +9,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # macos-15 是 arm64，GitHub 官方容量紧张时排队 15 分钟会被取消；Intel 池更稳
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
