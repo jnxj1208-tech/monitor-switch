@@ -18,7 +18,8 @@ jobs:
       matrix:
         include:
           - label: macOS (universal dmg)
-            os: macos-15
+            # macos-15 是 arm64，官方容量紧张时排队会被取消；Intel 池更稳
+            os: macos-15-intel
             bundles: dmg
             tauri_target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
