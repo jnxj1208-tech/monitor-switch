@@ -1,6 +1,6 @@
 # 运行流程 v3（Tailscale 直连）
 
-> 配套 [architecture.md](architecture.md)。核心变化：不再有 Cloudflare Worker 地址簿与地址上报；三端在同一个 Tailscale tailnet 内用 Mac 的 MagicDNS 名称 / `100.x` 地址直连 `:8000`。Mac 未开机时，Windows 版内置后端以 `monitor-switch-win:8000` 接管关屏/开屏。
+> 配套 [architecture.md](architecture.md)。核心变化：不再有 Cloudflare Worker 地址簿与地址上报；三端在同一个 Tailscale tailnet 内用 Mac 的 MagicDNS 名称 / `100.x` 地址直连 `:8000`。Mac 未开机时，Windows 版内置后端以 `monitor-switch-win:8000` 接管关屏/开屏，并支持单向切到 Mac。
 
 ---
 
@@ -52,7 +52,7 @@ flowchart TD
     N -->|"失败"| J["界面提示：检查 Tailscale、Mac 服务与 Windows 后端"]
 ```
 
-- **Windows 本机后端**：随 Tauri App 启动，监听 `0.0.0.0:8000`，提供 `/status`、`/power`、`/switch` 接口；`/power` 使用 `SC_MONITORPOWER` 关屏/开屏，`/switch` 不写 DDC、直接返回「不支持切换输入源」错误。Mac 恢复后下一次解析自动切回 Mac。
+- **Windows 本机后端**：随 Tauri App 启动，监听 `0.0.0.0:8000`，提供 `/status`、`/power`、`/switch` 接口；`/power` 使用 `SC_MONITORPOWER` 关屏/开屏；`/switch?action=mac` 通过 dxva2 写 VCP `0x60=1` 单向切到 Mac（成功后 `current=1`）；`/switch?action=win` 不写 DDC，直接返回「不支持切回 Windows，请使用 Mac 端或显示器 OSD」错误。Mac 恢复后下一次解析自动切回 Mac。
 - **手动「自动发现」**：Tailscale 未命中时，额外走同一局域网 UDP `8001` 广播兜底（旧能力）。
 - 地址抽屉可输入 MagicDNS 名称、`100.x` 地址与端口；`保存并重连` 后下一轮轮询按新地址探测。Windows 设备名需在 Tailscale 管理后台或 `tailscale set --hostname=monitor-switch-win` 设为 `monitor-switch-win`。
 - 轮询：忙时 1.5s，闲时 2.2s；离线时扫描最多 8 秒一次。
@@ -106,8 +106,8 @@ sequenceDiagram
     end
 ```
 
-- 回 Mac：单发输入码 `1`，约 2 s。
-- 切 Windows：整组 `3,4,2,15,16,17,18,5,6,7,8,9,10,11,12,13,14`，约 20–30 s；期间暂停周期回读。
+- 回 Mac：Mac 端单发输入码 `1`，约 2 s；Windows 备用后端通过 dxva2 写 `0x60=1`，同样单向切到 Mac。
+- 切 Windows：Mac 端整组 `3,4,2,15,16,17,18,5,6,7,8,9,10,11,12,13,14`，约 20–30 s；期间暂停周期回读。Windows 备用后端无法切回 Windows（只能由 Mac 端或显示器 OSD 完成）。
 - 失败：`last_error` 记录，客户端提示重试（重发整组）。
 
 ---
@@ -137,7 +137,7 @@ flowchart TD
 | Mac App 未运行 | 客户端 `/status` 超时 | 若 Windows 版 App 在线，自动切到 `monitor-switch-win` / Windows 本机后端；两端都不可达才提示「找不到控制服务」 |
 | Mac 换了局域网/Wi-Fi | Tailscale 地址不变 | 无需处理；仍是 `monitor-switch` / `100.x` |
 | Tailscale 未登录或断开 | 请求超时 | 提示检查三端 Tailscale 状态；恢复后下一轮自动连上 |
-| Mac 睡眠/未开机 | `/status` 超时 | 自动切到 Windows 备用后端（`monitor-switch-win` / 本机 `127.0.0.1`），仍可关闭/打开显示器；Mac 唤醒后自动切回 |
+| Mac 睡眠/未开机 | `/status` 超时 | 自动切到 Windows 备用后端（`monitor-switch-win` / 本机 `127.0.0.1`），仍可关闭/打开显示器及单向切到 Mac；Mac 唤醒后自动切回 |
 | 切换失败（current 未变） | `last_error` 有值 | 客户端显示重试，整组重发 |
 | 动作进行中重复点击 | `started=false` | 按钮禁用 + 提示「切换进行中」 |
 | iPhone 未给本地网络权限 | 请求失败 | 设置 → 隐私与安全性 → 本地网络开启 |

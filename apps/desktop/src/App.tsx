@@ -79,15 +79,24 @@ export default function App() {
     async (target: Source) => {
       if (!state || state.status.busy || state.current === target) return;
       if (state.addrSource === "local-win") {
+        if (target === "win") {
+          setNote({
+            kind: "warn",
+            title: "Windows 备用后端不支持切回 Windows",
+            detail: "Windows 只能单向切到 Mac，切回 Windows 请使用 Mac 端或显示器 OSD",
+            action: "关闭显示器 / 打开显示器仍可用",
+          });
+          return;
+        }
         setNote({
           kind: "warn",
-          title: "Windows 备用后端不支持切换输入源",
-          detail: "请使用 Mac 端切换，或在显示器 OSD 中切换输入源",
+          title: "正在单向切到 Mac",
+          detail: "Windows 会向显示器发送 HDMI 1；切换后无法从 Windows 切回，请用 Mac 端或显示器 OSD 切回 Windows",
           action: "关闭显示器 / 打开显示器仍可用",
         });
-        return;
+      } else {
+        setNote(null);
       }
-      setNote(null);
       // 乐观进入忙态，让计量器立刻出现（真实进度由轮询对齐）
       setState({
         ...state,

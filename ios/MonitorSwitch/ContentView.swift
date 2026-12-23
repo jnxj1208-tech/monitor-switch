@@ -182,7 +182,7 @@ struct AddressSheet: View {
                             RoundedRectangle(cornerRadius: DS.R.control)
                                 .strokeBorder(DS.C.line1, lineWidth: 1)
                         )
-                    Text("Mac 未开机时自动尝试 Windows 备用名 monitor-switch-win")
+                    Text("Mac 未开机时自动尝试 Windows 备用名 monitor-switch-win（可单向切到 Mac）")
                         .font(DS.F.caption)
                         .foregroundStyle(DS.C.txt3)
                 }

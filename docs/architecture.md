@@ -15,7 +15,7 @@
 | 2 | **UI 全部自建** | 每端都有自己的本地界面。Mac / Windows 用 Tauri v2 一套代码出两个包，iOS 用 SwiftUI |
 | 3 | **通信去中心化** | 不依赖公网地址簿或自建服务器；三端通过 Tailscale（WireGuard 加密隧道）直连 Mac 的 `:8000` |
 | 4 | **地址稳定** | Tailscale 节点地址（MagicDNS / `100.x`）不随局域网 DHCP 变化，无需上报与同步 |
-| 5 | **Mac 主控制端 + Windows 备用后端** | 输入源切换优先走 Mac 的 HDMI1 DDC；Mac 未开机时 Windows 内置本机后端接管关屏/开屏（系统级显示器电源） |
+| 5 | **Mac 主控制端 + Windows 备用后端** | 输入源切换优先走 Mac 的 HDMI1 DDC；Mac 未开机时 Windows 内置本机后端接管关屏/开屏（系统级显示器电源）与单向切到 Mac（dxva2 `0x60=1`） |
 
 ---
 
@@ -25,7 +25,7 @@
 |---|---|---|---|---|
 | Mac | **MonitorSwitch.dmg** | `.dmg`（内含 `.app`，未签名） | Tauri v2（Rust 核心 + 自建前端 UI） | Actions `desktop.yml`：`tauri build --target universal-apple-darwin` |
 | Windows | **MonitorSwitch-Setup.exe** | NSIS 安装包 | 同一套 Tauri 工程 | Actions `desktop.yml`：`tauri build --bundles nsis` |
-| iOS | **MonitorSwitch.ipa** | 未签名 `.ipa`，AltStore / SideStore 自签 | SwiftUI | Actions `ios.yml`（`macos-15`） |
+| iOS | **MonitorSwitch.ipa** | 未签名 `.ipa`，AltStore / SideStore 自签 | SwiftUI | Actions `ios.yml`（`macos-15-intel`） |
 
 **关键点**：Mac 和 Windows 是同一份 Tauri 工程的两个 target，共享：Tailscale 地址解析、HTTP 客户端、状态模型、UI 组件。macOS 启动内置 Python 执行器作为主后端；Windows 在 Tauri 进程内启动一个 Rust 本机 HTTP 后端（`src-tauri/src/win_backend.rs`，同样监听 `0.0.0.0:8000`）作为 Mac 离线时的备用控制端。
 
@@ -55,7 +55,7 @@ flowchart TB
         subgraph WIN["Windows · MonitorSwitch.exe"]
             WUI["自建 UI + 托盘"]
             WRES["地址解析<br/>缓存 Mac → 本机后端兜底 / Tailscale 发现"]
-            WHOST["内置 Rust 本机后端 0.0.0.0:8000<br/>/status · /power<br/>SC_MONITORPOWER（不碰 DDC）"]
+            WHOST["内置 Rust 本机后端 0.0.0.0:8000<br/>/status · /power · /switch(mac 单向)<br/>SC_MONITORPOWER + dxva2 0x60=1"]
             WCACHE[("config.json<br/>%APPDATA%")]
             WUI <--> WRES
             WRES <--> WCACHE
@@ -75,15 +75,15 @@ flowchart TB
 
     MON["HKC S2716Q<br/>HDMI1=Mac(1) · DP=Windows(4)"]
     MDDC -->|"DDC/CI"| MON
-    WHOST -.->|"系统显示器电源"| MON
+    WHOST -.->|"系统显示器电源 + 单向 HDMI1"| MON
     MAC -->|"HDMI1 画面"| MON
     WIN -->|"DP 画面"| MON
 ```
 
 **边界原则**
 
-1. **Mac 是主控制端**：DDC 输入源切换只在 HDMI1 侧可靠；Windows 只能单向切到 Mac 且切不回来，因此 Windows 后端仅在 Mac 不可达时提供关屏/开屏兜底，不提供输入源切换（`/switch` 返回明确的「不支持」错误）。
-2. **本地 HTTP API 统一**：Mac `server.py` 与 Windows 内置后端均监听 `0.0.0.0:8000`，路径一致；`/status`、`/power` 行为一致，`/switch` 在 Windows 端只返回「不支持」错误。Windows 后端使用 MagicDNS 名 `monitor-switch-win` 供手机兜底访问，本机桌面端通过 `127.0.0.1:8000` 回落。
+1. **Mac 是主控制端**：DDC 输入源切换只在 HDMI1 侧可靠；Windows 写 dxva2 `0x60=1` 只能单向切到 Mac 且切不回来，因此 Windows 后端仅在 Mac 不可达时提供关屏/开屏兜底和单向切到 Mac（`action=win` 返回明确的「不支持」错误）。
+2. **本地 HTTP API 统一**：Mac `server.py` 与 Windows 内置后端均监听 `0.0.0.0:8000`，路径一致；`/status`、`/power` 行为一致，`/switch?action=mac` 在 Windows 端走 dxva2 单向切换，`action=win` 返回「不支持」错误。Windows 后端使用 MagicDNS 名 `monitor-switch-win` 供手机兜底访问，本机桌面端通过 `127.0.0.1:8000` 回落。
 3. **不使用任何中心化地址服务**：Cloudflare Worker、KV、自定义域名、`TOKEN`、`agent/address_sync.py` 已全部移除；流量不经过第三方中继（仅 Tailscale 自身协调连接，必要时走 Tailscale DERP 中继，均为 WireGuard 加密）。
 4. **UI 不进浏览器**：三端各自渲染界面；Mac 的 `/` 与 `/ui` 仅作为 v1 兼容保留。
 
@@ -165,10 +165,10 @@ flowchart LR
 * **优先做客户端，同时内置备用后端**：Mac 可达时只对 Mac 的 `:8000` 发 HTTP；Mac 不可达时回落到本机 `127.0.0.1:8000` 的 Rust 后端。
 * **本机后端（`src-tauri/src/win_backend.rs`）**：Tauri 启动时在后台线程绑定 `0.0.0.0:8000`，提供与 Mac 相同的 `/status`、`/switch`、`/power`；状态 JSON 额外带 `backend: "windows"`。端口被占用时不阻塞 App，日志写入 `%APPDATA%\MonitorSwitch\backend.log`。
 * **显示器电源**：`/power?state=off|on` 使用 `PostMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2|-1)`。实测 Windows 上 `SetVCPFeature(0xD6=4)` 会关掉显示器但导致显示器从 PnP/dxva2 消失、分辨率掉到 1024×768 且无法软件唤醒，所以 Windows 后端不走 DDC 待机。
-* **输入源**：`/switch?action=mac|win` 不执行 DDC 写入，立即以 `last_error` 返回「Windows 备用后端不提供输入源切换，请使用 Mac 端或显示器 OSD」。实测 Windows 写 dxva2 `0x60=1` 只能单向把显示器切到 Mac，切走后 Windows 仍假报显示器在线，DDC 回读全部报 `-1071241847`，再写 `0x60=4` 也无法切回。
+* **输入源**：`/switch?action=mac` 枚举物理显示器并通过 dxva2 写 VCP `0x60=1`（优先选当前输入 `0x60=4` 的显示器），成功后 `current=1`；实测切走后 Windows 仍假报显示器在线、分辨率保持 2560×1440，DDC 回读全部报 `-1071241847`，再写 `0x60=4` 也无法切回，所以 `action=win` 不写 DDC，直接以 `last_error` 返回「Windows 备用后端不支持切回 Windows，请使用 Mac 端或显示器 OSD」。
 * **回退逻辑**：`resolve` 先探测缓存/手动的 Mac 地址；失败后 Windows 立即尝试 `127.0.0.1:8000`（`addrSource = local-win`，不覆盖缓存的 Mac 地址）。没有缓存地址时先做 Tailscale 自动发现，再回落本机。托盘动作也走同一 `resolve`，因此 Mac 离线时托盘「关闭显示器」同样落到 Windows 后端。Mac 恢复后下一轮解析自动切回。
 * 自建 UI 与 macOS 同构：Source Route + Sequence Meter + Power Pill + Status Rail；地址抽屉可手动填地址并触发「自动发现」。
-* 托盘菜单：`切到 Mac` / `切到 Windows` / `关闭显示器` / `打开显示器` / `开机自启` / `打开主界面` / `退出`。
+* 托盘菜单：`切到 Mac` / `切到 Windows` / `关闭显示器` / `打开显示器` / `开机自启` / `打开主界面` / `退出`。Mac 离线时托盘「切到 Mac」同样走 Windows 后端单向切换；「切到 Windows」由后端返回不支持。
 * 安装包：NSIS，安装到 `%LOCALAPPDATA%\MonitorSwitch`，配置写在 `%APPDATA%\MonitorSwitch\config.json`。
 
 ---
@@ -177,7 +177,7 @@ flowchart LR
 
 * SwiftUI 自建 UI：同一套 Source Route / Sequence Meter / Power Pill / Status Rail 语言，保留 17 格真实进度与触感反馈。
 * 地址解析：`UserDefaults` 保存的 Mac 主地址（默认 `monitor-switch`）→ 探测 `/status` → 失败时依次兜底 `monitor-switch`、`monitor-switch-win`（Windows 备用，不覆盖保存的 Mac 主地址）→ 可在地址面板手动输入 MagicDNS 名称 / `100.x` 地址并保存。
-* Mac 离线连到 `monitor-switch-win` 时，`addressSource` 显示「Windows 备用」；轮询每 8 秒低频探测一次 Mac 主地址，Mac 开机后自动切回。
+* Mac 离线连到 `monitor-switch-win` 时，`addressSource` 显示「Windows 备用」；轮询每 8 秒低频探测一次 Mac 主地址，Mac 开机后自动切回。连在 Windows 备用后端时可关屏/开屏及单向切到 Mac，不能切回 Windows（界面会提示改用 Mac 端或显示器 OSD）。
 * 轮询：仅前台每 2.5 s 拉 `/status`（切换中 1.5 s）；进入后台停止，回前台立即刷新一次。
 * 分发：GitHub Actions 出未签名 IPA → AltStore / SideStore 免费签名（7 天）；首次打开允许「本地网络」。
 
@@ -246,11 +246,11 @@ iOS `UserDefaults`：`lastHost`（字符串，保存的 Mac 主地址，默认 `
 
 | 端口 / 协议 | 方向 | 用途 | 说明 |
 |---|---|---|---|
-| TCP `8000` / HTTP | Win、iOS ↔ Mac（经 Tailscale）；Win、iOS ↔ Windows 备用后端（`monitor-switch-win` / 本机回环） | `/status`、`/switch`、`/power` | Tailscale 隧道或本机回环加密/隔离；Windows 后端 `/switch` 返回不支持 |
+| TCP `8000` / HTTP | Win、iOS ↔ Mac（经 Tailscale）；Win、iOS ↔ Windows 备用后端（`monitor-switch-win` / 本机回环） | `/status`、`/switch`、`/power` | Tailscale 隧道或本机回环加密/隔离；Windows 后端 `/switch?action=mac` 单向切到 Mac，`action=win` 不支持 |
 | UDP `41641`（及 NAT 打洞） | Tailscale 节点 ↔ 节点 / DERP | Tailscale 自身连接 | 由 Tailscale 管理，应用无需配置 |
 | UDP `5353` / mDNS | 局域网 ↔ Mac | `monitor-switch.local` | 旧别名兼容，可选 |
 | UDP `8001` / 广播 | Mac → 局域网 | 旧版脚本 / 自动发现兜底 | 保留为可选 |
-| DDC/CI | Mac → 显示器（HDMI1 通道常通） | `0x60` / `0xD6` / `0x10` / `0x12` | Windows 侧仅历史实测，现不用于控制 |
+| DDC/CI | Mac → 显示器（HDMI1 通道常通）；Windows → 显示器（仅单向切到 Mac） | `0x60` / `0xD6` / `0x10` / `0x12` | Mac 是主控制通道；Windows 仅用 dxva2 写 `0x60=1` 单向切到 Mac |
 | `WM_SYSCOMMAND / SC_MONITORPOWER` | Windows → 本机显示栈 | 关屏 / 开屏 | Windows 备用后端使用，不依赖 DDC |
 
 ---
@@ -264,7 +264,7 @@ monitor-switch/
 │       ├── src/                  # 前端 UI（React + TS）
 │       ├── src-tauri/
 │       │   ├── src/lib.rs        # 命令：bootstrap/refresh/switch/power/discover/set_host/hide/quit
-│       │   ├── src/win_backend.rs # Windows 内置 HTTP 后端：SC_MONITORPOWER 关屏/开屏
+│       │   ├── src/win_backend.rs # Windows 内置 HTTP 后端：SC_MONITORPOWER 关屏/开屏 + dxva2 单向切到 Mac
 │       │   ├── resources/executor/  # server.py + ddcctl（Mac sidecar）
 │       │   └── tauri.conf.json
 │       └── package.json
@@ -288,8 +288,8 @@ monitor-switch/
 
 ## 11. 已知限制
 
-* **硬件绑定**：输入源切换的 DDC 写入只有 Mac（HDMI1）可靠；Windows 后端不执行输入源切换。换显示器需重新实测输入码与 `WIN_SEQUENCE`。
-* **Tailscale 依赖**：三端必须登录且在线；Mac 睡眠/退出 Tailscale 时由 Windows 备用后端接管关屏/开屏，若 Windows 也不可达则客户端只能提示不可达。
+* **硬件绑定**：双向输入源切换的 DDC 写入只有 Mac（HDMI1）可靠；Windows 后端仅支持 dxva2 `0x60=1` 单向切到 Mac，`action=win` 必须由 Mac 端或显示器 OSD 完成。换显示器需重新实测输入码与 `WIN_SEQUENCE`。
+* **Tailscale 依赖**：三端必须登录且在线；Mac 睡眠/退出 Tailscale 时由 Windows 备用后端接管关屏/开屏与单向切到 Mac，若 Windows 也不可达则客户端只能提示不可达。
 * **iOS 地址能力**：无法调用 `tailscale status --json`，依赖约定短名 `monitor-switch` / `monitor-switch-win` 或手动填写 MagicDNS / 100.x。
 * **Windows 后端前提**：Windows 版 MonitorSwitch 保持运行并登录 Tailscale，设备名为 `monitor-switch-win`；首次监听 `0.0.0.0:8000` 需在 Windows 防火墙允许，8000 端口被占用时后端启动失败并记录日志。
 * **dmg 未签名**：首次需「右键 → 打开」。

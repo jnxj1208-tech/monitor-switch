@@ -18,7 +18,7 @@ final class MonitorClient: ObservableObject {
     }
 
     /// 约定：Mac 在 Tailscale 中的设备名设为 monitor-switch，MagicDNS 短名即可直接解析；
-    /// Windows 备用后端设为 monitor-switch-win，Mac 未开机时自动接管关屏/开屏。
+    /// Windows 备用后端设为 monitor-switch-win，Mac 未开机时自动接管关屏/开屏与单向切到 Mac。
     static let defaultHost = "monitor-switch"
     static let fallbackHost = "monitor-switch-win"
     static let defaultPort = 8000
@@ -44,6 +44,7 @@ final class MonitorClient: ObservableObject {
     private var preferredHost = ""
     private var preferredPort = 8000
     private var lastPrimaryProbe = Date.distantPast
+    private var isWindowsBackend = false
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
@@ -253,6 +254,7 @@ final class MonitorClient: ObservableObject {
             current = cur == 4 ? .win : .mac
         }
         if let d = obj["display_on"] as? Bool { displayOn = d }
+        isWindowsBackend = (obj["backend"] as? String) == "windows"
         busy = (obj["busy"] as? Bool) ?? false
         action = (obj["action"] as? String) ?? ""
         progress = (obj["progress"] as? Int) ?? 0
@@ -285,11 +287,11 @@ final class MonitorClient: ObservableObject {
 
     func switchTo(_ target: Source) {
         guard !busy, current != target else { return }
-        if host == Self.fallbackHost {
+        if (host == Self.fallbackHost || isWindowsBackend) && target == .win {
             notice = Notice(
                 kind: .warn,
-                title: "Windows 备用后端不支持切换输入源",
-                detail: "请使用 Mac 端切换，或在显示器 OSD 中切换输入源",
+                title: "Windows 备用后端不支持切回 Windows",
+                detail: "Windows 只能单向切到 Mac，切回 Windows 请使用 Mac 端或显示器 OSD",
                 hint: "关闭显示器 / 打开显示器仍可用"
             )
             return

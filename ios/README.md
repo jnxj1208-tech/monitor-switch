@@ -3,7 +3,7 @@
 原生 SwiftUI 小 App，功能和网页版一致：
 
 - 通信走 **Tailscale**：iPhone 与 Mac / Windows 登录同一个 tailnet，默认优先直连 Mac 的 MagicDNS 短名 `monitor-switch:8000`；Mac 不可达时自动尝试 Windows 备用名 `monitor-switch-win:8000`（不覆盖保存的 Mac 主地址），Mac 恢复后自动切回。地址失效时可在地址面板改成 `mac.<tailnet>.ts.net` 或 `100.x` 地址并保存
-- 直连控制端 HTTP 接口：`/status` 每 2.5 秒轮询（切换中 1.5 秒）；按钮调用 `/switch?action=mac|win`、`/power?state=off|on`。Windows 备用后端只负责关屏/开屏（系统级显示器电源），不提供输入源切换（Windows 只能单向切到 Mac 无法切回），界面会提示改用 Mac 端或显示器 OSD
+- 直连控制端 HTTP 接口：`/status` 每 2.5 秒轮询（切换中 1.5 秒）；按钮调用 `/switch?action=mac|win`、`/power?state=off|on`。Windows 备用后端负责关屏/开屏（系统级显示器电源）和单向切到 Mac（dxva2 `0x60=1`）；不支持切回 Windows，界面会提示改用 Mac 端或显示器 OSD
 - 4 个按钮：切到 Mac / 切到 Windows / 关闭显示器 / 打开显示器；顶部显示「当前输入源」「屏幕开/关」
 - Info.plist 已配置 `NSAllowsArbitraryLoads`（允许访问 tailnet 内的 HTTP）和 `NSLocalNetworkUsageDescription`（首次会弹本地网络权限）
 

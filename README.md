@@ -21,7 +21,7 @@
 
 这台显示器的 DDC/CI 输入切换有个很怪的特性（实测结论）：
 
-- **只有从 Mac（HDMI 口）发 DDC 命令才稳定可靠**；Windows 侧写入一律无效（回读报 `os error -1071241847`）。
+- **只有从 Mac（HDMI 口）发 DDC 命令才稳定可靠**；Windows 侧写入大多数情况下回读报 `os error -1071241847`，但 dxva2 写 `0x60=1` 可单向把画面切到 Mac（切回 Windows 仍必须靠 Mac 端）。
 - 切回 Mac：单发输入码 `1` 即可，约 2 秒。
 - 切到 Windows：**必须快速连续发送一整组输入码**（17 个码），单发会被显示器自动弹回 Mac，全程约 20–30 秒。
 - 切换期间**不能有并发的 DDC 读轮询**，否则会互相干扰导致偶发失败。
@@ -30,9 +30,9 @@ v2 落地口径：**Mac 是主控制端**：DDC 执行器（`server.py` + 定制
 
 **Windows 备用后端（v3.1）**：Windows 版 App 内置了一个 Rust 写的本机 HTTP 服务（同样监听 `0.0.0.0:8000`，API 与 Mac 端一致）。当 Mac 未开机、Tailscale 中的 `monitor-switch` 不可达时：
 
-- iPhone 自动尝试备用 MagicDNS 名 **`monitor-switch-win`**，连上后仍可点「关闭显示器 / 打开显示器」；
+- iPhone 自动尝试备用 MagicDNS 名 **`monitor-switch-win`**，连上后仍可点「关闭显示器 / 打开显示器」，并可单向切到 Mac；
 - Windows 桌面端在缓存的 Mac 地址不可达时自动回落到 `127.0.0.1:8000` 本机后端；Mac 恢复后自动切回 Mac；
-- Windows 后端关屏/开屏使用系统级 `SC_MONITORPOWER`（不依赖 DDC `0xD6`，不会改变分辨率或让显示器从 Windows 枚举中消失）；**Windows 端不提供输入源切换**（实测 Windows 写 VCP `0x60=1` 只能把显示器从 DP 单向切到 Mac，切到 Mac 后 Windows 侧 DDC 全部报 `-1071241847`、再写 `0x60=4` 也无法切回），备端会自动提示改用 Mac 端或显示器 OSD，关屏/开屏不受影响。
+- Windows 后端关屏/开屏使用系统级 `SC_MONITORPOWER`（不依赖 DDC `0xD6`，不会改变分辨率或让显示器从 Windows 枚举中消失）；**输入源只支持单向切到 Mac**：`action=mac` 通过 dxva2 写 VCP `0x60=1`（DP → HDMI1）；切到 Mac 后 Windows 侧 DDC 全部报 `-1071241847`、再写 `0x60=4` 也无法切回 DP，所以 `action=win` 返回不支持，切回 Windows 必须使用 Mac 端（17 码序列）或显示器 OSD。
 
 ## Tailscale 通信方案
 
@@ -49,7 +49,7 @@ v2 落地口径：**Mac 是主控制端**：DDC 执行器（`server.py` + 定制
 flowchart TB
     subgraph TS["Tailscale tailnet · WireGuard 加密"]
         EXE["Mac 内置 Python 执行器<br/>monitor-switch:8000<br/>/status · /switch · /power"]
-        WINB["Windows App 内置 Rust 后端<br/>monitor-switch-win:8000<br/>Mac 离线时接管关屏/开屏"]
+        WINB["Windows App 内置 Rust 后端<br/>monitor-switch-win:8000<br/>Mac 离线时接管关屏/开屏 + 单向切到 Mac"]
         WIN["Windows App（优先连 Mac）"]
         IOS["iPhone App（Mac 优先，Windows 备用）"]
         WIN -->|"HTTP :8000 · Tailscale IP / MagicDNS"| EXE
@@ -85,8 +85,8 @@ flowchart LR
 | 路径 | 说明 |
 |---|---|
 | `GET /status` | JSON：`busy / action / progress / total / last_result / last_error / current / display_on / ok`（Windows 后端额外带 `backend: "windows"`） |
-| `GET /switch?action=mac` | Mac 端：切到 Mac（HDMI1，输入码 1，约 2 秒）；Windows 端：不支持，返回 `last_error` |
-| `GET /switch?action=win` | Mac 端：切到 Windows（DP，17 码序列，约 20–30 秒）；Windows 端：不支持，返回 `last_error` |
+| `GET /switch?action=mac` | Mac 端：切到 Mac（HDMI1，输入码 1，约 2 秒）；Windows 端：通过 dxva2 写 VCP `0x60=1` 单向切到 Mac，成功后 `current=1` |
+| `GET /switch?action=win` | Mac 端：切到 Windows（DP，17 码序列，约 20–30 秒）；Windows 端：不支持切回，返回 `last_error`，需使用 Mac 端或显示器 OSD |
 | `GET /power?state=off` | Mac 端：VCP `0xD6 = 4` 待机；Windows 端：系统级 `SC_MONITORPOWER` 关闭显示 |
 | `GET /power?state=on` | Mac 端：VCP `0xD6 = 1` 并重试/重握手；Windows 端：系统级 `SC_MONITORPOWER` 唤醒 |
 
@@ -113,7 +113,7 @@ monitor-switch/
 ## 已知限制
 
 - 三端必须都登录 Tailscale 并保持在线；Mac 离线时 iPhone 会改连 Windows 备用后端（需 Windows 版 MonitorSwitch 保持运行并登录 Tailscale，且设备名为 `monitor-switch-win`）；两端都离线时客户端只能提示不可达（无法公网唤醒）。
-- Windows 后端只负责关屏/开屏兜底，不提供输入源切换：实测 Windows 写 VCP `0x60=1` 能单向切到 Mac，但切到 Mac 后 Windows DDC 全部报 `-1071241847`、无法用 `0x60=4` 切回 DP；切回必须靠 Mac 端（17 码序列）或显示器 OSD。
+- Windows 后端只负责关屏/开屏兜底和**单向切到 Mac**：实测 Windows 写 VCP `0x60=1` 能单向切到 Mac，但切到 Mac 后 Windows DDC 全部报 `-1071241847`、无法用 `0x60=4` 切回 DP；`action=win` 不支持，切回必须靠 Mac 端（17 码序列）或显示器 OSD。
 - Windows 自动发现依赖本机 `tailscale.exe`（默认 `C:\Program Files\Tailscale\tailscale.exe`，也会尝试 PATH）；没有 CLI 时请手动填写 Mac 的 MagicDNS 名称或 `100.x` 地址。
 - iOS 无法运行 `tailscale` CLI，只能靠约定名 `monitor-switch` / `monitor-switch-win` 或手动填写地址；请确认 iPhone 已连接 Tailscale。
 - Windows 首次监听 `0.0.0.0:8000` 时 Windows 防火墙可能弹窗，请允许通过（尤其是 Tailscale 网络）；若 8000 端口已被其他程序占用，Windows 后端会在 `%APPDATA%\MonitorSwitch\backend.log` 记录失败。

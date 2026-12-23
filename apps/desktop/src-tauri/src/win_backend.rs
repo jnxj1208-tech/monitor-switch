@@ -9,13 +9,16 @@
 //!   分辨率保持 2560×1440，`SC_MONITORPOWER=-1` 可正常唤醒。
 //! - 不使用 DDC `0xD6=4` 待机：实测会让显示器从 Windows 的 PnP / dxva2 枚举中消失，
 //!   分辨率掉到 1024×768，且无法再从 Windows 软件唤醒。
-//! - 输入源切换：实测 Windows 写 dxva2 VCP `0x60=1` 能把显示器从 DP 单向切到 HDMI1（Mac），
-//!   但随后 Windows 会把显示器当成仍在线的 2560×1440 显示器，DDC 回读全部报
-//!   -1071241847，再写 `0x60=4` 也无法切回 DP；只能靠 Mac 端或显示器 OSD 切回。
-//!   因此 Windows 后端不提供输入源切换：`/switch` 不触碰 DDC，直接返回明确的「不支持」错误。
+//! - 输入源切换：仅支持单向「Windows → Mac」。实测 Windows 写 dxva2 VCP `0x60=1`
+//!   能把显示器从 DP 切到 HDMI1（Mac）；但随后 Windows 会把显示器当成仍在线的
+//!   2560×1440 显示器，DDC 回读全部报 -1071241847，再写 `0x60=4` 也无法切回 DP；
+//!   只能靠 Mac 端（HDMI1 常通）或显示器 OSD 切回。
+//!   因此 Windows 后端只执行 `action=mac`（单向），`action=win` 返回明确的「不支持」错误。
 
+use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -93,9 +96,53 @@ impl WinState {
 
 /* ───────────────────────── 显示器电源（系统级） ───────────────────────── */
 
+#[repr(C)]
+#[allow(dead_code)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalMonitor {
+    handle: *mut c_void,
+    description: [u16; 128],
+}
+
+type MonitorEnumProc =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32;
+
 #[link(name = "user32")]
 extern "system" {
+    fn EnumDisplayMonitors(
+        hdc: *mut c_void,
+        lprect: *const Rect,
+        lpfn: Option<MonitorEnumProc>,
+        lparam: isize,
+    ) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+#[link(name = "dxva2")]
+extern "system" {
+    fn GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor: *mut c_void, count: *mut u32) -> i32;
+    fn GetPhysicalMonitorsFromHMONITOR(
+        hmonitor: *mut c_void,
+        count: u32,
+        monitors: *mut PhysicalMonitor,
+    ) -> i32;
+    fn GetVCPFeatureAndVCPFeatureReply(
+        hmonitor: *mut c_void,
+        code: u8,
+        vcp_type: *mut u32,
+        current: *mut u32,
+        maximum: *mut u32,
+    ) -> i32;
+    fn SetVCPFeature(hmonitor: *mut c_void, code: u8, value: u32) -> i32;
+    fn DestroyPhysicalMonitor(hmonitor: *mut c_void) -> i32;
 }
 
 const HWND_BROADCAST: isize = 0xFFFF;
@@ -121,6 +168,124 @@ fn set_monitor_power(on: bool) -> Result<(), String> {
             .raw_os_error()
             .unwrap_or(0) as u32;
         Err(format!("发送显示器电源指令失败（错误码 {err}）"))
+    }
+}
+
+/* ───────────────────────── 输入源单向切换（dxva2 DDC） ───────────────────────── */
+
+const VCP_INPUT_SOURCE: u8 = 0x60;
+const INPUT_HDMI1_MAC: u32 = 1;
+const INPUT_DISPLAYPORT_WIN: u32 = 4;
+
+struct PhysicalMonitorList(Vec<*mut c_void>);
+
+impl Drop for PhysicalMonitorList {
+    fn drop(&mut self) {
+        for &handle in &self.0 {
+            if !handle.is_null() {
+                unsafe {
+                    DestroyPhysicalMonitor(handle);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmonitor: *mut c_void,
+    _hdc: *mut c_void,
+    _rect: *mut Rect,
+    lparam: isize,
+) -> i32 {
+    let list = unsafe { &mut *(lparam as *mut PhysicalMonitorList) };
+    let mut count: u32 = 0;
+    let got_count = unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) };
+    if got_count != 0 && count > 0 {
+        let zero = PhysicalMonitor {
+            handle: ptr::null_mut(),
+            description: [0u16; 128],
+        };
+        let mut monitors = vec![zero; count as usize];
+        let ok = unsafe {
+            GetPhysicalMonitorsFromHMONITOR(hmonitor, count, monitors.as_mut_ptr())
+        };
+        if ok != 0 {
+            for monitor in monitors {
+                // 实测这台机器的 dxva2 返回的 hPhysicalMonitor 可能为 0，但后续
+                // GetVCPFeature / SetVCPFeature 仍可正常工作；保留空句柄占位。
+                list.0.push(monitor.handle);
+            }
+        }
+    }
+    1
+}
+
+fn enumerate_physical_monitors() -> PhysicalMonitorList {
+    let mut list = PhysicalMonitorList(Vec::new());
+    let lparam = (&mut list as *mut PhysicalMonitorList) as isize;
+    unsafe {
+        EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(enum_monitor_proc), lparam);
+    }
+    list
+}
+
+fn read_vcp(handle: *mut c_void, code: u8) -> Option<u32> {
+    let mut vcp_type: u32 = 0;
+    let mut current: u32 = 0;
+    let mut maximum: u32 = 0;
+    let ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(
+            handle,
+            code,
+            &mut vcp_type,
+            &mut current,
+            &mut maximum,
+        )
+    };
+    if ok != 0 {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+/// 单向切到 Mac：通过 dxva2 写 VCP `0x60=1`（HDMI1）。
+/// 切换后 Windows 侧无法再用 `0x60=4` 切回 DP，这是硬件/驱动实测限制。
+fn switch_to_mac() -> Result<(), String> {
+    let monitors = enumerate_physical_monitors();
+    if monitors.0.is_empty() {
+        return Err("未找到可控显示器（请确认显示器已连接）".into());
+    }
+
+    // 优先选当前输入为 DP（0x60=4）的物理显示器；读不到时退回第一台
+    let mut target = monitors.0[0];
+    let mut already_mac = false;
+    for &handle in &monitors.0 {
+        match read_vcp(handle, VCP_INPUT_SOURCE) {
+            Some(INPUT_DISPLAYPORT_WIN) => {
+                target = handle;
+                break;
+            }
+            Some(INPUT_HDMI1_MAC) => {
+                target = handle;
+                already_mac = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if already_mac {
+        return Ok(());
+    }
+
+    let ok = unsafe { SetVCPFeature(target, VCP_INPUT_SOURCE, INPUT_HDMI1_MAC) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(0);
+        Err(format!("写入显示器输入源失败（错误码 {err}）"))
     }
 }
 
@@ -155,15 +320,32 @@ fn finish_action(state: &WinState, result: Option<String>, error: Option<String>
 
 fn spawn_switch(state: Arc<WinState>, target: String) {
     thread::spawn(move || {
-        // 不触碰 DDC：Windows 写 0x60=1 只能单向切到 Mac 且无法切回，并会让 DDC 持续报错
+        if target == "mac" {
+            let result = switch_to_mac();
+            thread::sleep(Duration::from_millis(300));
+            match result {
+                Ok(()) => {
+                    {
+                        let mut g = state.inner.lock().unwrap();
+                        g.current = Some(1);
+                    }
+                    finish_action(
+                        &state,
+                        Some("已切换到 Mac（HDMI 1）；Windows 无法切回，请使用 Mac 端或显示器 OSD 切回 Windows".into()),
+                        None,
+                    );
+                }
+                Err(e) => finish_action(&state, None, Some(e)),
+            }
+            return;
+        }
+
+        // 切回 Windows 必须由 Mac 端（17 码序列）或显示器 OSD 完成
         thread::sleep(Duration::from_millis(150));
-        let target_label = if target == "mac" { "Mac" } else { "Windows" };
         finish_action(
             &state,
             None,
-            Some(format!(
-                "Windows 备用后端不提供输入源切换（尝试切到 {target_label}）；Windows 只能单向切到 Mac 且无法切回，请使用 Mac 端切换或在显示器 OSD 中切换输入源"
-            )),
+            Some("Windows 备用后端不支持切回 Windows；Windows 只能单向切到 Mac，请使用 Mac 端或显示器 OSD 切回".into()),
         );
     });
 }

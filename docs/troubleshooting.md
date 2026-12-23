@@ -38,13 +38,13 @@
 
 ## 4. Windows 侧 DDC 输入源切换基本是死路；关屏不要写 0xD6
 
-现象：`monitor-input.exe`（v1.2.10）能枚举、能读亮度，但写 `0x60` 后回读报 `os error -1071241847`，输入源不变。重置显卡驱动、改分辨率、连发、断电重启显示器都救不回来。后续用 dxva2 `SetVCPFeature(0x60, 1)` 复测：返回成功且**显示器确实从 DP 切到了 HDMI1（Mac）**；但 Windows 仍把该显示器枚举为在线、分辨率保持 2560×1440（显示器是单向切走，Windows 无感知），随后所有 VCP 回读持续报 `-1071241847`，再写 `SetVCPFeature(0x60, 4)` 也返回成功但**无法切回 DP**，必须由 Mac 端（17 码序列）或显示器 OSD 切回。**结论：Windows 侧输入源切换只能单向 Windows→Mac，不能作为控制通道**；Windows 备用后端的 `/switch` 不触碰 DDC，直接返回「不支持」错误，关屏/开屏仍走 `SC_MONITORPOWER`。
+现象：`monitor-input.exe`（v1.2.10）能枚举、能读亮度，但写 `0x60` 后回读报 `os error -1071241847`，输入源不变。重置显卡驱动、改分辨率、连发、断电重启显示器都救不回来。后续用 dxva2 `SetVCPFeature(0x60, 1)` 复测：返回成功且**显示器确实从 DP 切到了 HDMI1（Mac）**；但 Windows 仍把该显示器枚举为在线、分辨率保持 2560×1440（显示器是单向切走，Windows 无感知），随后所有 VCP 回读持续报 `-1071241847`，再写 `SetVCPFeature(0x60, 4)` 也返回成功但**无法切回 DP**，必须由 Mac 端（17 码序列）或显示器 OSD 切回。**结论：Windows 侧输入源切换只能单向 Windows→Mac，不能作为双向控制通道**；Windows 备用后端仅对 `/switch?action=mac` 执行 dxva2 `0x60=1` 单向切到 Mac，`action=win` 返回「不支持」错误，关屏/开屏仍走 `SC_MONITORPOWER`。
 
 **Windows 关屏实测注意**：用 dxva2 `SetVCPFeature(0xD6=4)` 能把 HKC S2716Q 关掉，但显示器随后从 Windows 的 PnP / dxva2 枚举中消失，分辨率掉到 1024×768，且 Windows 侧（包括 `SC_MONITORPOWER -1`、改分辨率、模拟输入、AMD ADL AUX）都无法再唤醒，只能按显示器实体电源键。因此 Windows 后端的 `/power` 改用系统级 `SC_MONITORPOWER`，不再写 `0xD6`。
 
 **系统级 `SC_MONITORPOWER` 实测（Windows 后端现用方案）**：发送 `SC_MONITORPOWER=2` 后显示器正常关屏，PnP 仍为 `Generic Monitor (S2716Q) OK`、分辨率保持 2560×1440；此时 `0xD6` 回读失败但 `0x60`/`0x10` 仍可读。发送 `SC_MONITORPOWER=-1` 后屏幕唤醒，DDC 恢复正常。
 
-**Windows 写 `0x60` 的补充实测**：`SetVCPFeature(0x60, 4)`（当前输入值）返回成功，写入后立即回读会短暂失败，等待约 2–3 秒后可读回 `4`。`SetVCPFeature(0x60, 1)` 确实把显示器切到了 Mac 的 HDMI1（Mac 画面出现），但 Windows 侧显示器枚举与 2560×1440 分辨率保持不变，DDC 所有 VCP 回读持续报 `-1071241847`，且 `SetVCPFeature(0x60, 4)` 虽返回成功也不能切回 DP——只能靠 Mac 端或 OSD 切回。因此 Windows 后端完全移除了 dxva2，只保留 `SC_MONITORPOWER` 电源控制；主通道仍是 Mac 的 HDMI。
+**Windows 写 `0x60` 的补充实测**：`SetVCPFeature(0x60, 4)`（当前输入值）返回成功，写入后立即回读会短暂失败，等待约 2–3 秒后可读回 `4`。`SetVCPFeature(0x60, 1)` 确实把显示器切到了 Mac 的 HDMI1（Mac 画面出现），但 Windows 侧显示器枚举与 2560×1440 分辨率保持不变，DDC 所有 VCP 回读持续报 `-1071241847`，且 `SetVCPFeature(0x60, 4)` 虽返回成功也不能切回 DP——只能靠 Mac 端或 OSD 切回。因此 Windows 后端只为 `action=mac` 保留 dxva2 `0x60=1` 单向切换，`action=win` 直接返回不支持；电源控制仍只用 `SC_MONITORPOWER`，主控制通道仍是 Mac 的 HDMI。
 
 ## 5. 切换后画面偏暗 → 查对比度，不是亮度
 
