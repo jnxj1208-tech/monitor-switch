@@ -41,6 +41,8 @@ cd ios
 
 限制：免费账号同时最多 3 个自签 App，证书 7 天过期（续签后数据不丢）。
 
+云端构建产物：推送 `ios/**` 后由 GitHub Actions 的 `iOS Build` 工作流生成，在对应 run 的 Artifacts 中下载 `MonitorSwitch-unsigned-ipa`。
+
 ## 结构
 
 ```
